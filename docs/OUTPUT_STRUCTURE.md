@@ -5,7 +5,8 @@ visualizations into experiment subdirectories under `output/`.
 The examples can also write animations and checkpoints according to their
 configuration. Tracked artifacts describe earlier example runs.
 
-From a disposable checkout, run the two native validators on CPU:
+From a disposable checkout, complete the CPU installation steps before
+running the two numerical validators. [CPU quick start](QUICKSTART.md)
 
 ```sh
 MPLBACKEND=Agg .venv/bin/python validation/validate_vfe_computation.py
