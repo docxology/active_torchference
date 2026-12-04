@@ -324,6 +324,10 @@ class ActiveInferenceAgent:
             Dictionary with agent state.
         """
         return {
+            "models": {
+                name: {key: tensor.to("cpu", copy=True) for key, tensor in model.state_dict().items()}
+                for name, model in (("generative", self.generative_model), ("transition", self.transition_model))
+            },
             "beliefs": self.beliefs.to_dict(),
             "policy": self.policy_evaluator.to_dict(),
             "config": self.config.to_dict()
@@ -336,6 +340,11 @@ class ActiveInferenceAgent:
         Args:
             state_dict: Dictionary with agent state.
         """
+        # Legacy checkpoints have no weights. Keep the target agent's models in that case.
+        if "models" in state_dict:
+            self.generative_model.load_state_dict(state_dict["models"]["generative"])
+            self.transition_model.load_state_dict(state_dict["models"]["transition"])
+
         # Load beliefs
         beliefs_dict = state_dict["beliefs"]
         self.beliefs.mean = torch.tensor(
@@ -351,6 +360,11 @@ class ActiveInferenceAgent:
             requires_grad=True
         )
         
+        for key in ("prior_mean", "prior_log_std"):
+            if key in beliefs_dict:
+                prior = getattr(self.beliefs, key)
+                prior.copy_(torch.as_tensor(beliefs_dict[key], dtype=prior.dtype, device=prior.device))
+
         # Load policy
         policy_dict = state_dict["policy"]
         self.policy_evaluator.action_mean = torch.tensor(
