@@ -47,3 +47,12 @@ uv run --no-sync python scripts/pipeline/stage_04_validate.py --project working/
 Inspect `output/pdf/active_torchference_combined.pdf`, `output/web/index.html`,
 and `output/reports/` in the disposable copy. The render includes six
 sections, the regenerated CPU plots, and data from an archived episode.
+The project environment resolves dependencies independently of the pinned
+renderer lock. The render check and plot regeneration provide separate
+evidence.
+
+For a source-level review, the [numerical evidence](manuscript/03_evidence.md)
+identifies the [archived episode](../output/simple_navigation/data/episode_0000.json).
+The tracked [VFE plot](../validation/outputs/vfe_validation.png) and
+[EFE plot](../validation/outputs/efe_validation.png) are prior validator
+outputs. They can be inspected without regenerating the figures.
