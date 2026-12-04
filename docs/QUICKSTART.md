@@ -9,8 +9,15 @@ uv pip install --python .venv/bin/python --index https://download.pytorch.org/wh
 uv pip install --python .venv/bin/python -e .
 ```
 
-The package supports Python 3.11 or later and PyTorch 2.0 or later. The
-commands select the CPU build used to validate the manuscript.
+The package declares Python 3.11 or later and PyTorch 2.0 or later.
+The commands pin Torch for this example installation. The other project
+dependencies are resolved from version ranges.
+
+The [checkpoint regression review](https://github.com/docxology/active_torchference/pull/23)
+reports 109 passing tests with CPython 3.12 and CPU PyTorch 2.5.1. The
+[PyTorch CPU index](https://download.pytorch.org/whl/cpu/torch/) lists
+Torch 2.15.0+cpu Linux x86-64 wheels for CPython 3.12, 3.14, and 3.15.
+Active Torchference test results for 3.14.10 and 3.15.2 remain unverified.
 
 ```python
 from active_torchference import ActiveInferenceAgent, Config, ContinuousEnvironment
