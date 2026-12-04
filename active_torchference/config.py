@@ -84,6 +84,7 @@ class Config:
             "action_dim": self.action_dim,
             "learning_rate_beliefs": self.learning_rate_beliefs,
             "learning_rate_policy": self.learning_rate_policy,
+            "num_belief_iterations": self.num_belief_iterations,
             "num_policy_iterations": self.num_policy_iterations,
             "num_rollouts": self.num_rollouts,
             "horizon": self.horizon,
@@ -103,5 +104,12 @@ class Config:
     @classmethod
     def from_dict(cls, config_dict: Dict[str, Any]) -> "Config":
         """Create configuration from dictionary."""
-        return cls(**config_dict)
+        values = dict(config_dict)
+        dtype = values.get("dtype")
+        if isinstance(dtype, str):
+            resolved_dtype = getattr(torch, dtype.removeprefix("torch."), None)
+            if not isinstance(resolved_dtype, torch.dtype):
+                raise ValueError(f"Unknown torch dtype: {dtype!r}")
+            values["dtype"] = resolved_dtype
+        return cls(**values)
 

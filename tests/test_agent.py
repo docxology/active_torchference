@@ -179,6 +179,44 @@ def test_agent_save_load_state():
     )
 
 
+def test_checkpoint_restores_models_priors_and_config():
+    import json
+
+    config = Config(dtype=torch.float64, num_belief_iterations=7, seed=23)
+    agent = ActiveInferenceAgent(config)
+    agent.beliefs.set_prior(torch.ones(config.hidden_dim), torch.full((config.hidden_dim,), 2.0))
+    state = agent.save_state()
+    restored_config = Config.from_dict(json.loads(json.dumps(state["config"])))
+    assert restored_config.dtype is torch.float64
+    assert restored_config.num_belief_iterations == 7
+    restored = ActiveInferenceAgent(restored_config)
+    hidden = torch.ones(config.hidden_dim, dtype=config.dtype)
+    action = torch.ones(config.action_dim, dtype=config.dtype)
+    expected_observation = agent.generative_model(hidden).detach().clone()
+    expected_transition = agent.transition_model(hidden, action).detach().clone()
+
+    with torch.no_grad():
+        for model in (agent.generative_model, agent.transition_model,
+                      restored.generative_model, restored.transition_model):
+            for parameter in model.parameters():
+                parameter.zero_()
+    restored.load_state(state)
+    assert torch.equal(restored.generative_model(hidden), expected_observation)
+    assert torch.equal(restored.transition_model(hidden, action), expected_transition)
+    restored.reset()
+    assert torch.equal(restored.beliefs.mean, agent.beliefs.prior_mean)
+    assert torch.equal(restored.beliefs.log_std, agent.beliefs.prior_log_std)
+
+    del state["models"]
+    old_config = dict(state["config"])
+    del old_config["num_belief_iterations"]
+    legacy = ActiveInferenceAgent(Config.from_dict(old_config))
+    assert legacy.config.num_belief_iterations == Config().num_belief_iterations
+    before = legacy.transition_model(hidden, action).detach().clone()
+    legacy.load_state(state)
+    assert torch.equal(legacy.transition_model(hidden, action), before)
+
+
 def test_agent_deterministic_behavior():
     """Test deterministic behavior with seed."""
     config1 = Config(seed=42, obs_dim=2, action_dim=2)
