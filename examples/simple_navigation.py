@@ -1,29 +1,19 @@
-"""
-Simple navigation example using Active Inference.
+"""Demonstrate active-inference rollouts toward a fixed goal in continuous 2D space.
 
-Agent learns to navigate to a goal in continuous 2D space.
+The agent updates beliefs and its action distribution, not its fixed model
+weights. The resulting trajectories illustrate behavior, not learned navigation.
 """
 
+import matplotlib.pyplot as plt
 import torch
-from active_torchference import (
-    Config,
-    ActiveInferenceAgent,
-    ContinuousEnvironment,
-    OutputManager
-)
-from active_torchference.orchestrators import ExperimentRunner, Visualizer, Animator, Logger
+
+from active_torchference import ActiveInferenceAgent, Config, ContinuousEnvironment, OutputManager
+from active_torchference.orchestrators import Animator, ExperimentRunner, Logger, Visualizer
 
 
 def main():
-    """Run simple navigation experiment with unified outputs."""
-    
-    # Step 1: Create unified output structure
-    output_mgr = OutputManager(
-        output_root="./output",
-        experiment_name="simple_navigation"
-    )
-    
-    # Step 2: Configuration
+    """Run and save the continuous navigation demonstration."""
+    output_mgr = OutputManager.new_run("simple_navigation")
     config = Config(
         hidden_dim=8,
         obs_dim=2,
@@ -34,51 +24,42 @@ def main():
         horizon=3,
         epistemic_weight=0.5,
         pragmatic_weight=1.0,
-        seed=42
+        seed=42,
     )
-    
-    # Step 3: Initialize agent and environment
+
     agent = ActiveInferenceAgent(config)
-    goal_position = torch.tensor([2.0, 2.0])
+    goal_position = torch.tensor([2.0, 2.0], device=config.device, dtype=config.dtype)
     environment = ContinuousEnvironment(config, goal_position=goal_position)
-    
-    # Step 4: Setup logging and visualization with unified output
     logger = Logger(output_manager=output_mgr)
-    visualizer = Visualizer(output_manager=output_mgr)
-    animator = Animator(output_manager=output_mgr)
-    
-    # Step 5: Create experiment runner
     runner = ExperimentRunner(agent, environment, logger, config)
-    
-    # Step 6: Run experiment
-    print("Running Active Inference Navigation Experiment...")
-    results = runner.run(
-        num_episodes=5,
-        max_steps_per_episode=100,
-        deterministic=False,
-        verbose=True
+
+    print("Running continuous navigation rollouts with a fixed model...")
+    runner.run(num_episodes=5, max_steps_per_episode=32)
+
+    final_history = agent.get_history()
+    print(
+        "\nAll episodes are logged. Plots and GIFs show only the final episode, "
+        "using the observations before each action."
     )
-    
-    # Step 7: Get agent history
-    history = agent.get_history()
-    
-    # Step 8: Visualize results (saved to output/simple_navigation/visualizations/)
-    print("\nGenerating visualizations...")
-    visualizer.plot_free_energy(history)
-    visualizer.plot_beliefs(history)
-    visualizer.plot_trajectory_2d(history, goal=goal_position)
-    visualizer.plot_actions(history)
-    visualizer.plot_comprehensive_summary(history, goal=goal_position)
-    
-    # Step 9: Create animations (saved to output/simple_navigation/animations/)
-    print("\nGenerating animations...")
-    animator.animate_trajectory_2d(history, goal=goal_position)
-    animator.animate_beliefs(history)
-    animator.animate_comprehensive(history, goal=goal_position)
-    
-    print(f"\n✓ Experiment complete! All outputs in: {output_mgr.experiment_dir}")
+
+    visualizer = Visualizer(output_manager=output_mgr)
+    plt.close(visualizer.plot_free_energy(final_history, title="Final Episode: Free Energy"))
+    plt.close(visualizer.plot_beliefs(final_history, title="Final Episode: Beliefs"))
+    plt.close(
+        visualizer.plot_trajectory_2d(
+            final_history, goal=goal_position, title="Final Episode: Pre-action Observed Trajectory"
+        )
+    )
+    plt.close(visualizer.plot_actions(final_history, title="Final Episode: Actions"))
+    plt.close(visualizer.plot_comprehensive_summary(final_history, goal=goal_position))
+
+    animator = Animator(output_manager=output_mgr)
+    animator.animate_trajectory_2d(final_history, goal=goal_position)
+    animator.animate_beliefs(final_history)
+    animator.animate_comprehensive(final_history, goal=goal_position)
+
+    print(f"\nOutputs: {output_mgr.experiment_dir}")
 
 
 if __name__ == "__main__":
     main()
-

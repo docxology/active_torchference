@@ -1,509 +1,510 @@
 #!/usr/bin/env python3
-"""
-Run all examples with comprehensive validation and logging.
+"""Run examples in isolated directories and validate their generated artifacts."""
 
-Executes each example in safe-to-fail mode, validates outputs,
-and generates detailed report of all saved files and analyses.
-"""
-
-import sys
-import subprocess
+import argparse
+from base64 import b64decode
+from dataclasses import dataclass, fields
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from itertools import chain, islice
 import json
+import math
+import os
 from pathlib import Path
-from datetime import datetime
-from typing import Dict, Tuple
+from pickle import UnpicklingError
+from struct import error as StructError
+import subprocess
+import sys
+import tempfile
 import time
 
+from PIL import Image, ImageSequence
+import torch
 
-class ExampleValidator:
-    """Validates example execution and output generation."""
-    
-    def __init__(self, output_root: Path = Path("./output")):
-        """
-        Initialize validator.
-        
-        Args:
-            output_root: Root directory for all outputs.
-        """
-        self.output_root = output_root
-        self.results = {}
-        self.start_time = datetime.now()
-    
-    def run_example(self, example_path: Path, timeout: int = 300) -> Tuple[bool, str, float]:
-        """
-        Run a single example script.
-        
-        Args:
-            example_path: Path to example script.
-            timeout: Maximum execution time in seconds.
-        
-        Returns:
-            Tuple of (success, output, execution_time).
-        """
-        print(f"\n{'='*70}")
-        print(f"Running: {example_path.name}")
-        print(f"{'='*70}")
-        
-        start = time.time()
-        
+from active_torchference import ActiveInferenceAgent, Config
+from examples.epistemic_pragmatic_balance import (
+    COMPARISON_OUTPUT,
+    COMPARISON_PLOT,
+    SWEEP_SETTINGS,
+    balance_run_name,
+)
+
+
+@dataclass(frozen=True)
+class _Example:
+    output_name: str
+    timeout: int
+    episodes: int = 1
+    plots: tuple[str, ...] = ()
+    animations: tuple[str, ...] = ()
+    custom_metric: str | None = None
+
+
+@dataclass(frozen=True)
+class _Episode:
+    steps: int
+    total_vfe: float
+    total_efe: float
+
+
+_ROOT = Path(__file__).resolve().parent
+_CONFIG_FIELDS = frozenset(field.name for field in fields(Config) if field.init)
+_BELIEF_PLOTS = ("free_energy.png", "beliefs.png")
+_NAVIGATION_PLOTS = _BELIEF_PLOTS + ("trajectory.png", "summary.png")
+_ANALYSIS_PLOTS = (
+    "beliefs_with_uncertainty.png",
+    "efe_per_action.png",
+    "epistemic_pragmatic_balance.png",
+)
+_REPORT_PLOTS = ("free_energy.png",) + _ANALYSIS_PLOTS
+_ANIMATIONS = ("trajectory_animation.gif", "beliefs_animation.gif", "comprehensive_animation.gif")
+_IMAGE_TRAILERS = {"PNG": b"\0\0\0\0IEND\xaeB`\x82", "GIF": b";"}
+_EXAMPLES = {
+    "unified_output_example": _Example(
+        "unified_demo", 120, 3, _NAVIGATION_PLOTS + ("actions.png",), _ANIMATIONS
+    ),
+    "simple_navigation": _Example(
+        "simple_navigation", 180, 5, _NAVIGATION_PLOTS + ("actions.png",), _ANIMATIONS
+    ),
+    "gridworld_exploration": _Example(
+        "gridworld_exploration", 120, 3, _NAVIGATION_PLOTS, custom_metric="unique_positions"
+    ),
+    "custom_environment": _Example(
+        "oscillator_tracking",
+        240,
+        3,
+        _NAVIGATION_PLOTS + ("tracking_error.png",),
+        custom_metric="tracking_error",
+    ),
+    "epistemic_pragmatic_balance": _Example(COMPARISON_OUTPUT, 300),
+    "complete_analysis_demo": _Example(
+        "complete_analysis",
+        120,
+        plots=_BELIEF_PLOTS + _ANALYSIS_PLOTS + ("analysis_report.html",),
+        animations=("beliefs_animation.gif",),
+    ),
+    "comprehensive_fixes_demo": _Example(
+        "comprehensive_fixes",
+        120,
+        plots=_NAVIGATION_PLOTS + ("actions.png",) + _ANALYSIS_PLOTS,
+        animations=_ANIMATIONS,
+    ),
+}
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+def _number(value) -> bool:
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _positive_int(value) -> bool:
+    return type(value) is int and value > 0
+
+
+def _read_object(path: Path) -> dict:
+    with path.open(encoding="utf-8") as file:
+        data = json.load(file, parse_float=_finite_float, parse_constant=_finite_float)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
+
+
+def _validate_config(config: dict) -> Config:
+    if missing := _CONFIG_FIELDS - config.keys():
+        raise ValueError(f"missing configuration fields: {', '.join(sorted(missing))}")
+    if unexpected := config.keys() - _CONFIG_FIELDS:
+        names = ", ".join(sorted(map(str, unexpected)))
+        raise ValueError(f"unexpected configuration fields: {names}")
+    return Config.from_dict(config, apply_seed=False)
+
+
+def _read_config(path: Path) -> dict:
+    config = _read_object(path)
+    _validate_config(config)
+    return config
+
+
+def _read_episode(path: Path, config: dict | None) -> _Episode:
+    episode = _read_object(path)
+    steps = episode.get("steps")
+    if not _positive_int(steps):
+        raise ValueError("steps must be a positive integer")
+    if type(episode.get("done")) is not bool:
+        raise ValueError("done must be a boolean")
+    for key, dimension in (
+        ("observations", "obs_dim"),
+        ("preferred_observations", "obs_dim"),
+        ("actions", "action_dim"),
+        ("beliefs", "hidden_dim"),
+    ):
+        values = episode.get(key)
+        width = config[dimension] if config is not None else None
+        if (
+            not isinstance(values, list)
+            or len(values) != steps
+            or any(
+                not isinstance(row, list)
+                or not row
+                or (width is not None and len(row) != width)
+                or not all(map(_number, row))
+                for row in values
+            )
+        ):
+            raise ValueError(
+                f"{key} must contain {steps} finite vectors of the configured dimension"
+            )
+    for metric in ("vfe", "efe"):
+        total, average = episode.get(f"total_{metric}"), episode.get(f"avg_{metric}")
+        if not _number(total) or not _number(average) or not math.isclose(total / steps, average):
+            raise ValueError(f"total_{metric} and avg_{metric} must be finite and agree with steps")
+    return _Episode(steps, episode["total_vfe"], episode["total_efe"])
+
+
+def _read_metrics(path: Path, episodes: list[_Episode], custom_metric: str | None) -> None:
+    metrics = _read_object(path)
+    timesteps = metrics.get("timesteps")
+    if (
+        not isinstance(timesteps, list)
+        or not timesteps
+        or any(type(step) is not int for step in timesteps)
+    ):
+        raise ValueError("timesteps must be a nonempty integer series")
+    count = len(timesteps)
+    if episodes:
+        expected_steps = chain.from_iterable(range(episode.steps) for episode in episodes)
+        if count != sum(episode.steps for episode in episodes) or any(
+            a != b for a, b in zip(timesteps, expected_steps)
+        ):
+            raise ValueError("timesteps disagree with the sequence of episode lengths")
+
+    def check_series(values, key):
+        if not isinstance(values, list) or len(values) != count or not all(map(_number, values)):
+            raise ValueError(f"{key} must contain {count} finite values")
+
+    for key in ("vfe", "efe", "distance_to_goal"):
+        check_series(metrics.get(key), key)
+    for key in ("vfe", "efe"):
+        values = iter(metrics[key])
+        for index, episode in enumerate(episodes):
+            # Match the runner's stepwise accumulation, including for signed EFE.
+            total = 0.0
+            for value in islice(values, episode.steps):
+                total += value
+            if not math.isclose(total, getattr(episode, f"total_{key}"), abs_tol=1e-9):
+                raise ValueError(f"{key} total disagrees with episode {index:04d}")
+    custom = metrics.get("custom")
+    if not isinstance(custom, dict):
+        raise ValueError("custom must be a JSON object")
+    if custom_metric is not None:
+        check_series(custom.get(custom_metric), f"custom.{custom_metric}")
+
+
+def _check_checkpoint(path: Path, config: dict | None) -> None:
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except (
+        EOFError,
+        IndexError,
+        KeyError,
+        OverflowError,
+        RuntimeError,
+        TypeError,
+        UnpicklingError,
+    ) as error:
+        raise ValueError(f"unreadable PyTorch checkpoint: {error}") from error
+    if not isinstance(state, dict):
+        raise ValueError("expected a saved agent state")
+    for section in ("models", "beliefs", "policy", "config"):
+        if not isinstance(state.get(section), dict):
+            raise ValueError(f"checkpoint {section} must be a dictionary")
+
+    restore_config = _validate_config(state["config"])
+    if config is not None and state["config"] != config:
+        raise ValueError("checkpoint configuration disagrees with config.json")
+    restore_config.device = torch.device("cpu")
+
+    for name in ("generative", "transition"):
+        model = state["models"].get(name)
+        if not isinstance(model, dict) or not model:
+            raise ValueError(f"checkpoint models.{name} must be a nonempty state dictionary")
+        if not all(isinstance(key, str) for key in model):
+            raise ValueError(f"checkpoint models.{name} parameter names must be strings")
+    for section, names, width in (
+        (
+            "beliefs",
+            ("mean", "log_std", "prior_mean", "prior_log_std"),
+            restore_config.hidden_dim,
+        ),
+        ("policy", ("action_mean", "action_log_std"), restore_config.action_dim),
+    ):
+        for name in names:
+            vector = state[section].get(name)
+            if (
+                not isinstance(vector, list)
+                or len(vector) != width
+                or not all(map(_number, vector))
+            ):
+                raise ValueError(
+                    f"checkpoint {section}.{name} must be a vector of {width} finite numbers"
+                )
+
+    try:
+        with torch.random.fork_rng(devices=[]):
+            ActiveInferenceAgent(restore_config).load_state(state)
+    except (OverflowError, RuntimeError, TypeError) as error:
+        raise ValueError(f"could not restore checkpoint: {error}") from error
+
+
+class _ReportImages(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.sources: list[str | None] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img":
+            self.sources.append(dict(attrs).get("src"))
+
+
+def _check_report(path: Path) -> None:
+    text = path.read_text(encoding="utf-8").strip()
+    if text[:15].lower() != "<!doctype html>" or text[-7:].lower() != "</html>":
+        raise ValueError("expected a complete HTML report")
+    parser = _ReportImages()
+    parser.feed(text)
+    parser.close()
+    if len(parser.sources) != len(_REPORT_PLOTS):
+        raise ValueError(
+            f"expected {len(_REPORT_PLOTS)} embedded plots, found {len(parser.sources)}"
+        )
+
+    prefix = "data:image/png;base64,"
+    for source, plot in zip(parser.sources, _REPORT_PLOTS):
+        if not source or not source.startswith(prefix):
+            raise ValueError(f"expected an embedded PNG for {plot}")
+        try:
+            embedded = b64decode(source[len(prefix) :], validate=True)
+        except ValueError as error:
+            raise ValueError(f"invalid base64 for embedded {plot}") from error
+        try:
+            # The producer embeds the exact bytes it saves in each detached plot.
+            if not embedded or embedded != path.with_name(plot).read_bytes():
+                raise ValueError(f"embedded {plot} does not match the saved plot")
+        except FileNotFoundError as error:
+            raise ValueError(f"saved plot for embedded {plot} is missing") from error
+
+
+def _check_media(path: Path, *, expected_frames: int | None = None) -> None:
+    if path.suffix == ".html":
+        _check_report(path)
+        return
+    image_format = path.suffix[1:].upper()
+    trailer = _IMAGE_TRAILERS[image_format]
+    with path.open("rb") as file:
+        size = file.seek(0, os.SEEK_END)
+        file.seek(max(0, size - len(trailer)))
+        if file.read(len(trailer)) != trailer:
+            raise ValueError(f"incomplete {image_format} image")
+        try:
+            if image_format == "GIF":
+                frame_count = 0
+                with Image.open(file, formats=["GIF"]) as image:
+                    for frame in ImageSequence.Iterator(image):
+                        frame.load()
+                        frame_count += 1
+                if expected_frames is not None and frame_count != expected_frames:
+                    raise ValueError(f"expected {expected_frames} GIF frames, found {frame_count}")
+            else:
+                with Image.open(file, formats=["PNG"]) as image:
+                    image.verify()
+                with Image.open(file, formats=["PNG"]) as image:
+                    image.load()
+        except (Image.DecompressionBombError, OSError, StructError, SyntaxError) as error:
+            raise ValueError(f"invalid {image_format} image: {error}") from error
+
+
+class _ArtifactValidator:
+    def __init__(self, work_dir: Path):
+        self.work_dir = work_dir
+        self.errors: list[str] = []
+
+    def check(self, path: Path, reader):
+        name = path.relative_to(self.work_dir)
+        try:
+            return reader(path)
+        except FileNotFoundError:
+            self.errors.append(f"{name}: missing")
+        except (OSError, ValueError) as error:
+            self.errors.append(f"{name}: {error}")
+        return None
+
+    def experiment(self, directory: Path, example: _Example, weights=None) -> None:
+        config_path = directory / "config/config.json"
+        config = self.check(config_path, _read_config)
+        if (
+            config is not None
+            and weights is not None
+            and (config["epistemic_weight"], config["pragmatic_weight"]) != weights
+        ):
+            self.errors.append(
+                f"{config_path.relative_to(self.work_dir)}: expected weights {weights}"
+            )
+        data_dir = directory / "data"
+        expected = [data_dir / f"episode_{episode:04d}.json" for episode in range(example.episodes)]
+        for path in sorted(set(data_dir.glob("episode_*.json")).difference(expected)):
+            self.errors.append(f"{path.relative_to(self.work_dir)}: unexpected episode file")
+        episodes = []
+        last_episode = None
+        for path in expected:
+            last_episode = self.check(path, lambda file: _read_episode(file, config))
+            if last_episode is not None:
+                episodes.append(last_episode)
+        if len(episodes) != example.episodes:
+            episodes.clear()
+        self.check(
+            directory / "logs/metrics.json",
+            lambda file: _read_metrics(file, episodes, example.custom_metric),
+        )
+        self.check(
+            directory / "checkpoints/final_checkpoint.pt",
+            lambda file: _check_checkpoint(file, config),
+        )
+        for filename in example.plots:
+            self.check(directory / "visualizations" / filename, _check_media)
+        expected_frames = last_episode.steps if last_episode is not None else None
+        for filename in example.animations:
+            self.check(
+                directory / "animations" / filename,
+                lambda file: _check_media(file, expected_frames=expected_frames),
+            )
+
+    def validate(self, example: _Example) -> None:
+        directory = self.work_dir / "output" / example.output_name
+        if example.output_name == COMPARISON_OUTPUT:
+            self.check(directory / COMPARISON_PLOT, _check_media)
+            runs = {balance_run_name(*weights): weights for weights in SWEEP_SETTINGS}
+            for path in sorted(directory.glob("*/")):
+                if path.name not in runs:
+                    self.errors.append(f"{path.relative_to(self.work_dir)}: unexpected balance run")
+            for subrun, weights in runs.items():
+                self.experiment(directory / subrun, example, weights)
+        else:
+            self.experiment(directory, example)
+
+
+def _run_example(script: Path, work_dir: Path, example: _Example) -> dict:
+    work_dir.mkdir()
+    log_path = work_dir / "process.log"
+    validation = _ArtifactValidator(work_dir)
+    started = time.monotonic()
+    returncode = None
+    env = {**os.environ, "MPLBACKEND": "Agg"}
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{_ROOT}{os.pathsep}{pythonpath}" if pythonpath else str(_ROOT)
+    with log_path.open("wb") as log:
         try:
             result = subprocess.run(
-                [sys.executable, str(example_path)],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=example_path.parent.parent
+                [sys.executable, str(script)],
+                cwd=work_dir,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=example.timeout,
+                check=False,
             )
-            
-            execution_time = time.time() - start
-            
-            success = result.returncode == 0
-            output = result.stdout + result.stderr
-            
-            if success:
-                print(f"✓ SUCCESS ({execution_time:.1f}s)")
-            else:
-                print(f"✗ FAILED ({execution_time:.1f}s)")
-                print(f"Return code: {result.returncode}")
-            
-            return success, output, execution_time
-            
+            returncode = result.returncode
+            if returncode != 0:
+                validation.errors.append(f"child exited with status {returncode}")
         except subprocess.TimeoutExpired:
-            execution_time = time.time() - start
-            print(f"✗ TIMEOUT after {timeout}s")
-            return False, f"Timeout after {timeout}s", execution_time
-        
-        except Exception as e:
-            execution_time = time.time() - start
-            print(f"✗ ERROR: {e}")
-            return False, str(e), execution_time
-    
-    def validate_output_structure(self, experiment_name: str) -> Dict:
-        """
-        Validate output directory structure and contents.
-        
-        Args:
-            experiment_name: Name of experiment to validate.
-        
-        Returns:
-            Dictionary with validation results.
-        """
-        experiment_dir = self.output_root / experiment_name
-        
-        if not experiment_dir.exists():
-            return {
-                "exists": False,
-                "error": f"Directory not found: {experiment_dir}"
-            }
-        
-        # Expected subdirectories
-        subdirs = {
-            "config": experiment_dir / "config",
-            "logs": experiment_dir / "logs",
-            "checkpoints": experiment_dir / "checkpoints",
-            "visualizations": experiment_dir / "visualizations",
-            "animations": experiment_dir / "animations",
-            "data": experiment_dir / "data",
-            "metadata": experiment_dir / "metadata"
-        }
-        
-        validation = {
-            "exists": True,
-            "experiment_dir": str(experiment_dir),
-            "subdirectories": {},
-            "files": {},
-            "total_files": 0
-        }
-        
-        # Check subdirectories and count files
-        for name, path in subdirs.items():
-            if path.exists():
-                files = list(path.glob("*"))
-                validation["subdirectories"][name] = {
-                    "exists": True,
-                    "file_count": len(files),
-                    "files": [f.name for f in files]
-                }
-                validation["total_files"] += len(files)
-            else:
-                validation["subdirectories"][name] = {
-                    "exists": False,
-                    "file_count": 0,
-                    "files": []
-                }
-        
-        # Load and validate specific files
-        config_file = subdirs["config"] / "config.json"
-        if config_file.exists():
-            try:
-                with open(config_file) as f:
-                    config = json.load(f)
-                validation["files"]["config"] = {
-                    "exists": True,
-                    "valid": True,
-                    "keys": list(config.keys())
-                }
-            except Exception as e:
-                validation["files"]["config"] = {
-                    "exists": True,
-                    "valid": False,
-                    "error": str(e)
-                }
-        
-        metrics_file = subdirs["logs"] / "metrics.json"
-        if metrics_file.exists():
-            try:
-                with open(metrics_file) as f:
-                    metrics = json.load(f)
-                validation["files"]["metrics"] = {
-                    "exists": True,
-                    "valid": True,
-                    "timesteps": len(metrics.get("timesteps", [])),
-                    "vfe_values": len(metrics.get("vfe", [])),
-                    "efe_values": len(metrics.get("efe", [])),
-                    "keys": list(metrics.keys())
-                }
-            except Exception as e:
-                validation["files"]["metrics"] = {
-                    "exists": True,
-                    "valid": False,
-                    "error": str(e)
-                }
-        
-        return validation
-    
-    def validate_comparative_output(self, base_dir: Path) -> Dict:
-        """
-        Validate comparative experiment output structure.
-        
-        Args:
-            base_dir: Base directory containing multiple experiments.
-        
-        Returns:
-            Dictionary with validation results.
-        """
-        if not base_dir.exists():
-            return {
-                "exists": False,
-                "error": f"Directory not found: {base_dir}"
-            }
-        
-        validation = {
-            "exists": True,
-            "base_dir": str(base_dir),
-            "experiments": {},
-            "comparison_files": []
-        }
-        
-        # Find comparison summary files
-        for item in base_dir.glob("*.png"):
-            validation["comparison_files"].append(item.name)
-        
-        # Find sub-experiments
-        for subdir in base_dir.iterdir():
-            if subdir.is_dir() and subdir.name.startswith("balance_"):
-                exp_validation = self.validate_output_structure_relative(subdir)
-                validation["experiments"][subdir.name] = exp_validation
-        
-        return validation
-    
-    def validate_output_structure_relative(self, experiment_dir: Path) -> Dict:
-        """
-        Validate output structure for a directory (not in standard output root).
-        
-        Args:
-            experiment_dir: Path to experiment directory.
-        
-        Returns:
-            Dictionary with validation results.
-        """
-        subdirs = {
-            "config": experiment_dir / "config",
-            "logs": experiment_dir / "logs",
-            "checkpoints": experiment_dir / "checkpoints",
-            "visualizations": experiment_dir / "visualizations",
-            "animations": experiment_dir / "animations",
-            "data": experiment_dir / "data",
-            "metadata": experiment_dir / "metadata"
-        }
-        
-        validation = {
-            "subdirectories": {},
-            "total_files": 0
-        }
-        
-        for name, path in subdirs.items():
-            if path.exists():
-                files = list(path.glob("*"))
-                validation["subdirectories"][name] = {
-                    "exists": True,
-                    "file_count": len(files)
-                }
-                validation["total_files"] += len(files)
-            else:
-                validation["subdirectories"][name] = {
-                    "exists": False,
-                    "file_count": 0
-                }
-        
-        return validation
-    
-    def generate_report(self) -> str:
-        """
-        Generate comprehensive validation report.
-        
-        Returns:
-            Formatted report string.
-        """
-        total_time = (datetime.now() - self.start_time).total_seconds()
-        
-        report = []
-        report.append("="*80)
-        report.append("EXAMPLE VALIDATION REPORT")
-        report.append("="*80)
-        report.append(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        report.append(f"Total execution time: {total_time:.1f}s")
-        report.append("")
-        
-        # Summary statistics
-        total_examples = len(self.results)
-        successful = sum(1 for r in self.results.values() if r["success"])
-        failed = total_examples - successful
-        
-        report.append("SUMMARY")
-        report.append("-"*80)
-        report.append(f"Total examples: {total_examples}")
-        report.append(f"Successful: {successful}")
-        report.append(f"Failed: {failed}")
-        report.append(f"Success rate: {successful/total_examples*100:.1f}%")
-        report.append("")
-        
-        # Detailed results
-        report.append("DETAILED RESULTS")
-        report.append("-"*80)
-        
-        for example_name, result in self.results.items():
-            report.append(f"\n{example_name}")
-            report.append("  " + "-"*76)
-            
-            if result["success"]:
-                report.append(f"  Status: ✓ SUCCESS")
-            else:
-                report.append(f"  Status: ✗ FAILED")
-            
-            report.append(f"  Execution time: {result['execution_time']:.2f}s")
-            
-            if "validation" in result and result["validation"].get("exists"):
-                val = result["validation"]
-                report.append(f"  Output directory: {val['experiment_dir']}")
-                report.append(f"  Total files: {val['total_files']}")
-                
-                report.append(f"\n  Subdirectories:")
-                for subdir, info in val["subdirectories"].items():
-                    status = "✓" if info["exists"] else "✗"
-                    report.append(f"    {status} {subdir:15s} ({info['file_count']} files)")
-                    if info["exists"] and info["file_count"] > 0:
-                        for filename in sorted(info["files"])[:5]:
-                            report.append(f"        • {filename}")
-                        if info["file_count"] > 5:
-                            report.append(f"        • ... and {info['file_count']-5} more")
-                
-                if "files" in val:
-                    report.append(f"\n  Key files:")
-                    for file_type, file_info in val["files"].items():
-                        if file_info.get("valid"):
-                            report.append(f"    ✓ {file_type}.json - Valid")
-                            if file_type == "metrics":
-                                report.append(f"        Timesteps: {file_info['timesteps']}")
-                                report.append(f"        VFE values: {file_info['vfe_values']}")
-                                report.append(f"        EFE values: {file_info['efe_values']}")
-                        else:
-                            report.append(f"    ✗ {file_type}.json - Invalid or missing")
-            
-            elif "comparative_validation" in result:
-                val = result["comparative_validation"]
-                report.append(f"  Output directory: {val['base_dir']}")
-                report.append(f"  Comparison files: {len(val['comparison_files'])}")
-                for cf in val["comparison_files"]:
-                    report.append(f"    • {cf}")
-                report.append(f"  Sub-experiments: {len(val['experiments'])}")
-                for exp_name, exp_val in val["experiments"].items():
-                    report.append(f"    • {exp_name}: {exp_val['total_files']} files")
-            
-            if not result["success"] and "output" in result:
-                report.append(f"\n  Error output (last 200 chars):")
-                error_snippet = result["output"][-200:]
-                for line in error_snippet.split('\n'):
-                    if line.strip():
-                        report.append(f"    {line}")
-        
-        report.append("\n" + "="*80)
-        report.append("VALIDATION COMPLETE")
-        report.append("="*80)
-        
-        if failed == 0:
-            report.append("✅ ALL EXAMPLES PASSED")
-        else:
-            report.append(f"⚠️  {failed} EXAMPLE(S) FAILED")
-        
-        report.append("")
-        
-        return "\n".join(report)
-    
-    def save_report(self, filepath: Path):
-        """
-        Save report to file.
-        
-        Args:
-            filepath: Path to save report.
-        """
-        report = self.generate_report()
-        
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        
-        with open(filepath, 'w') as f:
-            f.write(report)
-        
-        print(f"\n✓ Report saved to: {filepath}")
+            validation.errors.append(f"child timed out after {example.timeout}s")
+        except OSError as error:
+            validation.errors.append(f"could not start child: {error}")
+    elapsed = time.monotonic() - started
+    if returncode == 0:
+        validation.validate(example)
+    artifacts = sorted(
+        path.relative_to(work_dir).as_posix()
+        for path in (work_dir / "output").rglob("*")
+        if path.is_file()
+    )
+    return {
+        "success": not validation.errors,
+        "returncode": returncode,
+        "execution_time": elapsed,
+        "work_dir": str(work_dir),
+        "log": str(log_path),
+        "artifacts": artifacts,
+        "errors": validation.errors,
+    }
 
 
-def main():
-    """Run all examples with validation."""
-    
-    print("="*80)
-    print("RUNNING ALL ACTIVE TORCHFERENCE EXAMPLES")
-    print("="*80)
-    print(f"Start time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"Python: {sys.executable}")
-    print(f"Working directory: {Path.cwd()}")
-    print("")
-    
-    # Initialize validator
-    validator = ExampleValidator()
-    
-    # Define examples to run
-    examples_dir = Path("examples")
-    examples = [
-        {
-            "name": "unified_output_example",
-            "path": examples_dir / "unified_output_example.py",
-            "output_name": "unified_demo",
-            "timeout": 120
-        },
-        {
-            "name": "simple_navigation",
-            "path": examples_dir / "simple_navigation.py",
-            "output_name": "simple_navigation",
-            "timeout": 180
-        },
-        {
-            "name": "gridworld_exploration",
-            "path": examples_dir / "gridworld_exploration.py",
-            "output_name": "gridworld_exploration",
-            "timeout": 120
-        },
-        {
-            "name": "custom_environment",
-            "path": examples_dir / "custom_environment.py",
-            "output_name": "oscillator_tracking",
-            "timeout": 240
-        },
-        {
-            "name": "epistemic_pragmatic_balance",
-            "path": examples_dir / "epistemic_pragmatic_balance.py",
-            "output_name": "epistemic_pragmatic_comparison",
-            "timeout": 300,
-            "comparative": True
-        }
+def _write_reports(output_root: Path, results: dict[str, dict]) -> int:
+    timestamp = datetime.now(timezone.utc).isoformat()
+    successful = sum(result["success"] for result in results.values())
+    failed = len(results) - successful
+    report = {
+        "timestamp": timestamp,
+        "total_examples": len(results),
+        "successful": successful,
+        "failed": failed,
+        "results": results,
+    }
+    (output_root / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    lines = [
+        "EXAMPLE VALIDATION REPORT",
+        f"Generated: {timestamp}",
+        f"Successful: {successful}/{len(results)}; Failed: {failed}",
     ]
-    
-    # Run each example
-    for example in examples:
-        try:
-            # Run example
-            success, output, exec_time = validator.run_example(
-                example["path"],
-                example["timeout"]
+    for name, result in results.items():
+        status = "PASSED" if result["success"] else "FAILED"
+        lines.extend(
+            (
+                "",
+                f"{name}: {status} ({result['execution_time']:.2f}s)",
+                f"  Working directory: {result['work_dir']}",
+                f"  Child log: {result['log']}",
             )
-            
-            # Store basic results
-            validator.results[example["name"]] = {
-                "success": success,
-                "execution_time": exec_time,
-                "output": output
-            }
-            
-            # Validate outputs
-            if success:
-                print(f"\nValidating outputs for {example['name']}...")
-                
-                if example.get("comparative"):
-                    # Comparative experiment validation
-                    validation = validator.validate_comparative_output(
-                        Path("output") / example["output_name"]
-                    )
-                    validator.results[example["name"]]["comparative_validation"] = validation
-                    
-                    if validation.get("exists"):
-                        print(f"  ✓ Output directory exists")
-                        print(f"  ✓ Comparison files: {len(validation['comparison_files'])}")
-                        print(f"  ✓ Sub-experiments: {len(validation['experiments'])}")
-                    else:
-                        print(f"  ✗ Output directory not found")
-                else:
-                    # Standard experiment validation
-                    validation = validator.validate_output_structure(example["output_name"])
-                    validator.results[example["name"]]["validation"] = validation
-                    
-                    if validation.get("exists"):
-                        print(f"  ✓ Output directory exists")
-                        print(f"  ✓ Total files: {validation['total_files']}")
-                        
-                        # Check subdirectories
-                        for subdir, info in validation["subdirectories"].items():
-                            if info["exists"]:
-                                print(f"  ✓ {subdir}: {info['file_count']} files")
-                            else:
-                                print(f"  ✗ {subdir}: missing")
-                    else:
-                        print(f"  ✗ Output directory not found")
-            else:
-                print(f"\n⚠️  Skipping validation due to execution failure")
-        
-        except Exception as e:
-            print(f"\n✗ EXCEPTION: {e}")
-            validator.results[example["name"]] = {
-                "success": False,
-                "execution_time": 0,
-                "output": str(e)
-            }
-    
-    # Generate and display report
-    print("\n")
-    report = validator.generate_report()
-    print(report)
-    
-    # Save report
-    report_path = Path("validation") / "outputs" / f"examples_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-    validator.save_report(report_path)
-    
-    # Save JSON summary
-    json_path = report_path.with_suffix('.json')
-    with open(json_path, 'w') as f:
-        json.dump({
-            "timestamp": datetime.now().isoformat(),
-            "total_examples": len(validator.results),
-            "successful": sum(1 for r in validator.results.values() if r["success"]),
-            "results": validator.results
-        }, f, indent=2, default=str)
-    
-    print(f"✓ JSON summary saved to: {json_path}")
-    
-    # Exit with appropriate code
-    all_passed = all(r["success"] for r in validator.results.values())
-    sys.exit(0 if all_passed else 1)
+        )
+        lines.extend(f"  Error: {error}" for error in result["errors"])
+        lines.append(f"  Artifacts: {len(result['artifacts'])}")
+        lines.extend(f"    {artifact}" for artifact in result["artifacts"])
+    text = "\n".join(lines) + "\n"
+    (output_root / "report.txt").write_text(text, encoding="utf-8")
+    print(text, end="")
+    print(f"Reports and results: {output_root}")
+    return failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-root", type=Path, help="new directory for artifacts and reports")
+    parser.add_argument(
+        "--example", action="append", choices=_EXAMPLES, help="run only this example (repeatable)"
+    )
+    args = parser.parse_args(argv)
+    try:
+        if args.output_root is None:
+            output_root = Path(
+                tempfile.mkdtemp(prefix="active-torchference-examples-", dir=Path.cwd())
+            )
+        else:
+            output_root = args.output_root.expanduser().absolute()
+            output_root.mkdir(parents=True, exist_ok=False)
+    except OSError as error:
+        parser.error(f"could not create a fresh output directory: {error}")
+
+    scripts = _ROOT / "examples"
+    results = {}
+    for name in dict.fromkeys(args.example or _EXAMPLES):
+        print(f"Running {name}...", flush=True)
+        results[name] = _run_example(scripts / f"{name}.py", output_root / name, _EXAMPLES[name])
+    return int(_write_reports(output_root, results) != 0)
 
 
 if __name__ == "__main__":
-    main()
-
+    sys.exit(main())

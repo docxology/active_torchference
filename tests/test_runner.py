@@ -1,0 +1,189 @@
+import json
+
+import pytest
+import torch
+
+from active_torchference.agent import ActiveInferenceAgent
+from active_torchference.config import Config
+from active_torchference.environment import OscillatorEnvironment
+from active_torchference.orchestrators.logger import Logger
+from active_torchference.orchestrators.runner import ExperimentRunner
+from active_torchference.output_manager import OutputManager
+
+
+@pytest.fixture
+def runner_factory(tmp_path):
+    def create(environment_type=OscillatorEnvironment):
+        config = Config(
+            hidden_dim=2,
+            num_belief_iterations=1,
+            num_policy_iterations=1,
+            num_rollouts=2,
+            horizon=1,
+        )
+        agent = ActiveInferenceAgent(config)
+        environment = environment_type(config, frequency=0.5, noise_std=0.0)
+        output = OutputManager(output_root=tmp_path, experiment_name="runner")
+        return ExperimentRunner(agent, environment, Logger(output_manager=output))
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        yield create
+
+
+def test_refreshes_preference_for_each_agent_step(runner_factory):
+    rng_state = torch.get_rng_state()
+    runner = runner_factory()
+    episode = runner.run_episode(max_steps=3, deterministic=True)
+
+    torch.set_rng_state(rng_state)
+    agent = ActiveInferenceAgent(runner.config)
+    oscillator = OscillatorEnvironment(runner.config, frequency=0.5, noise_std=0.0)
+    observation = oscillator.reset()
+    agent.reset()
+    for step in range(episode["steps"]):
+        preference = oscillator.get_preferred_observation()
+        action, agent_info = agent.step(observation, preference, deterministic=True)
+        observation, _ = oscillator.step(action)
+
+        torch.testing.assert_close(episode["preferred_observations"][step], preference)
+        torch.testing.assert_close(episode["observations"][step], observation)
+        torch.testing.assert_close(episode["actions"][step], action)
+        torch.testing.assert_close(episode["beliefs"][step], agent_info["belief_mean"])
+        assert runner.logger.metrics["efe"][step] == pytest.approx(agent_info["efe"].item())
+
+    assert episode["steps"] == 3
+    assert not torch.equal(*episode["preferred_observations"][:2])
+
+
+class _BufferedOscillator(OscillatorEnvironment):
+    """An oscillator that exposes reusable buffers to callers."""
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.goal_buffer = torch.empty(config.obs_dim)
+        self.observation_buffer = torch.empty_like(self.goal_buffer)
+
+    def get_preferred_observation(self):
+        return self.goal_buffer.copy_(super().get_preferred_observation())
+
+    def step(self, action):
+        observation, info = super().step(action)
+        self.observation_buffer.copy_(observation)
+        info["observation"] = self.observation_buffer
+        info["done"] = torch.tensor(info["done"])
+        return self.observation_buffer, info
+
+
+def test_history_is_independent_of_reused_buffers_and_step_callbacks(runner_factory):
+    runner = runner_factory(_BufferedOscillator)
+    oscillator = runner.environment
+    oscillator.max_steps = 2
+    expected = {key: [] for key in ("observations", "actions", "beliefs", "preferred_observations")}
+    done_flags = []
+
+    def record_and_mutate(step, agent_info, env_info):
+        done_flags.append(env_info["done"])
+        expected["preferred_observations"].append(oscillator.goal_buffer.clone())
+        oscillator.get_preferred_observation()  # Reuse the buffer for the post-step goal.
+        for key, tensor in (
+            ("observations", env_info["observation"]),
+            ("actions", agent_info["action"]),
+            ("beliefs", agent_info["belief_mean"]),
+        ):
+            expected[key].append(tensor.clone())
+            tensor.add_(0.25)
+
+    runner.add_step_callback(record_and_mutate)
+    episode = runner.run_episode(max_steps=5, deterministic=True)
+
+    assert episode["steps"] == 2
+    assert episode["done"] is True
+    assert done_flags[0] is False
+    assert done_flags[1] is True
+    for key, values in expected.items():
+        torch.testing.assert_close(torch.stack(episode[key]), torch.stack(values))
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.0, True])
+def test_invalid_max_steps_is_rejected_before_reset(runner_factory, value):
+    runner = runner_factory()
+    episode = runner.run_episode(max_steps=1, deterministic=True)
+    assert episode["steps"] == 1
+    assert episode["done"] is False
+
+    with pytest.raises(ValueError, match="max_steps must be a positive integer"):
+        runner.run_episode(max_steps=value)
+
+    assert runner.environment.time_step == 1
+    assert len(runner.agent.get_history()["actions"]) == 1
+    assert runner.logger.metrics["timesteps"] == [0]
+
+
+@pytest.mark.parametrize("parameter", ["num_episodes", "max_steps_per_episode", "save_every"])
+@pytest.mark.parametrize("value", [0, -1, 1.0, True])
+def test_invalid_run_limits_are_rejected_before_side_effects(runner_factory, parameter, value):
+    runner = runner_factory()
+    with pytest.raises(ValueError, match=f"{parameter} must be a positive integer"):
+        runner.run(verbose=False, **{parameter: value})
+
+    assert runner.environment.state is None
+    assert runner.logger.metrics["timesteps"] == []
+    assert not any(
+        path.is_file() for path in runner.logger.output_manager.experiment_dir.rglob("*")
+    )
+
+
+def test_evaluate_validates_episode_count_before_calculating_checkpoint_interval(runner_factory):
+    runner = runner_factory()
+    with pytest.raises(ValueError, match="num_episodes must be a positive integer"):
+        runner.evaluate(num_episodes="2", verbose=False)
+
+
+@pytest.mark.parametrize("evaluate", [False, True], ids=["run", "evaluate"])
+def test_multi_episode_artifacts(runner_factory, evaluate):
+    runner = runner_factory()
+    runner.environment.max_steps = 2
+    output = runner.logger.output_manager
+    events = []
+
+    def on_step(step, agent_info, env_info):
+        events.append(("step", step))
+
+    def on_episode(index, episode):
+        events.append(("episode", index))
+        assert (output.data_dir / f"episode_{index:04d}.json").is_file()
+        assert not (output.checkpoints_dir / f"episode_{index + 1}_checkpoint.pt").exists()
+        episode["preferred_observations"][0].fill_(99)
+
+    runner.add_step_callback(on_step)
+    runner.add_episode_callback(on_episode)
+    options = {"num_episodes": 3, "max_steps_per_episode": 5, "verbose": False}
+    if evaluate:
+        results = runner.evaluate(**options)
+    else:
+        results = runner.run(**options, save_every=2, deterministic=True)
+
+    assert events == [
+        event for index in range(3) for event in (("step", 0), ("step", 1), ("episode", index))
+    ]
+    assert json.loads((output.config_dir / "config.json").read_text()) == results["config"]
+    metrics = json.loads((output.logs_dir / "metrics.json").read_text())
+    assert metrics["timesteps"] == [0, 1] * 3
+    for index, episode in enumerate(results["episodes"]):
+        persisted = json.loads((output.data_dir / f"episode_{index:04d}.json").read_text())
+        assert persisted["done"] is True
+        assert persisted["steps"] == 2
+        assert persisted["preferred_observations"] == [
+            goal.tolist() for goal in episode["preferred_observations"]
+        ]
+
+    checkpoints = {"final_checkpoint.pt"}
+    if not evaluate:
+        checkpoints.add("episode_2_checkpoint.pt")
+    assert {path.name for path in output.checkpoints_dir.iterdir()} == checkpoints
+    state = torch.load(output.checkpoints_dir / "final_checkpoint.pt", weights_only=True)
+    torch.testing.assert_close(
+        torch.tensor(state["policy"]["action_mean"]),
+        results["episodes"][-1]["actions"][-1],
+    )

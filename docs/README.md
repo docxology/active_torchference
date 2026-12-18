@@ -11,7 +11,7 @@
 - [Manuscript](manuscript/README.md) indexes the authored software note.
   The [build guide](manuscript-build.md) regenerates its figures and renders
   PDF and HTML.
-- [Backlog](backlog.md) retains previously identified implementation gaps.
+- [Backlog](backlog.md) tracks only open, repository-local work.
   [Historical guides](archive/README.md) preserve earlier documentation.
 
 [Examples](../examples/) and [tests](../tests/) remain next to their source.
