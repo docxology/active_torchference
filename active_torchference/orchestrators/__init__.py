@@ -7,4 +7,3 @@ from active_torchference.orchestrators.logger import Logger
 from active_torchference.output_manager import OutputManager
 
 __all__ = ["ExperimentRunner", "Visualizer", "Animator", "Logger", "OutputManager"]
-

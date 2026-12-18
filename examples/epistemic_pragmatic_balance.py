@@ -1,211 +1,119 @@
-"""
-Demonstrates epistemic vs pragmatic balance in Active Inference.
+"""Compare three EFE weight settings in matched-seed navigation episodes."""
 
-Compares agent behavior with different weightings of exploration (epistemic)
-and exploitation (pragmatic) values.
-"""
-
-import torch
-import matplotlib.pyplot as plt
 from pathlib import Path
-from active_torchference import (
-    Config,
-    ActiveInferenceAgent,
-    ContinuousEnvironment,
-    OutputManager
-)
-from active_torchference.orchestrators import ExperimentRunner, Logger
+
+SEED = 42
+COMPARISON_OUTPUT = "epistemic_pragmatic_comparison"
+COMPARISON_PLOT = "comparison_summary.png"
+# Keep the total weight fixed so a change in ratio does not rescale the whole objective.
+SWEEP_SETTINGS = ((1.9, 0.1), (1.0, 1.0), (0.1, 1.9))
+
+
+def balance_run_name(epistemic_weight: float, pragmatic_weight: float) -> str:
+    return f"balance_e{epistemic_weight}_p{pragmatic_weight}"
 
 
 def run_experiment_with_weights(
     epistemic_weight: float,
     pragmatic_weight: float,
-    base_output_dir: Path
+    base_output_dir: Path,
 ):
-    """
-    Run experiment with specific epistemic/pragmatic weights.
-    
-    Args:
-        epistemic_weight: Weight for exploration.
-        pragmatic_weight: Weight for exploitation.
-        base_output_dir: Base directory for outputs.
-    
-    Returns:
-        Experiment results dictionary.
-    """
-    # Create output manager for this configuration
-    output_mgr = OutputManager(
-        output_root=str(base_output_dir),
-        experiment_name=f"balance_e{epistemic_weight}_p{pragmatic_weight}"
+    """Run one navigation episode, holding setup and seed fixed across settings."""
+    import torch
+
+    from active_torchference import (
+        ActiveInferenceAgent,
+        Config,
+        ContinuousEnvironment,
+        OutputManager,
     )
-    
+    from active_torchference.orchestrators import ExperimentRunner, Logger
+
+    output_mgr = OutputManager.new_run(
+        balance_run_name(epistemic_weight, pragmatic_weight), output_root=base_output_dir
+    )
     config = Config(
-        hidden_dim=8,
-        obs_dim=2,
-        action_dim=2,
-        learning_rate_beliefs=0.1,
-        learning_rate_policy=0.05,
-        num_policy_iterations=10,
-        horizon=3,
+        num_belief_iterations=3,
+        num_policy_iterations=3,
+        num_rollouts=6,
         epistemic_weight=epistemic_weight,
         pragmatic_weight=pragmatic_weight,
-        seed=42
+        seed=SEED,
     )
-    
     agent = ActiveInferenceAgent(config)
-    goal_position = torch.tensor([2.0, 2.0])
-    environment = ContinuousEnvironment(config, goal_position=goal_position)
-    
+    # With no observation noise, the plotted positions and logged distances use the same state.
+    goal = torch.full((config.obs_dim,), 2.0, dtype=config.dtype, device=config.device)
+    environment = ContinuousEnvironment(config, goal_position=goal, noise_std=0.0)
     logger = Logger(output_manager=output_mgr)
-    
-    runner = ExperimentRunner(agent, environment, logger, config)
-    
+    runner = ExperimentRunner(agent, environment, logger)
     results = runner.run(
-        num_episodes=1,
-        max_steps_per_episode=100,
-        deterministic=False,
-        verbose=False
+        num_episodes=1, max_steps_per_episode=24, deterministic=True, verbose=False
     )
-    
     return {
         "config": config,
         "results": results,
         "history": agent.get_history(),
         "logger": logger,
-        "output_mgr": output_mgr
+        "output_mgr": output_mgr,
     }
 
 
 def main():
-    """Run comparison experiments with unified outputs."""
-    
-    print("Exploring Epistemic vs Pragmatic Balance in Active Inference\n")
-    print("="*70)
-    
-    # Create base output directory
-    base_output = Path("./output/epistemic_pragmatic_comparison")
-    base_output.mkdir(parents=True, exist_ok=True)
-    
-    # Define weight configurations to compare
-    configurations = [
-        {"name": "Pure Exploration", "epistemic": 2.0, "pragmatic": 0.1},
-        {"name": "Balanced", "epistemic": 1.0, "pragmatic": 1.0},
-        {"name": "Pure Exploitation", "epistemic": 0.1, "pragmatic": 2.0},
-    ]
-    
-    experiments = {}
-    
-    # Run experiments
-    for config in configurations:
-        print(f"\nRunning: {config['name']}")
-        print(f"  Epistemic Weight: {config['epistemic']}")
-        print(f"  Pragmatic Weight: {config['pragmatic']}")
-        
-        results = run_experiment_with_weights(
-            config["epistemic"],
-            config["pragmatic"],
-            base_output
+    import matplotlib.pyplot as plt
+    import torch
+
+    from active_torchference.output_manager import reserve_run_directory
+
+    base_output = reserve_run_directory(COMPARISON_OUTPUT)
+    fig, ((trajectory_ax, vfe_ax), (distance_ax, efe_ax)) = plt.subplots(
+        2, 2, figsize=(12, 8), layout="constrained"
+    )
+    for index, (epistemic, pragmatic) in enumerate(SWEEP_SETTINGS):
+        label = f"Epistemic {epistemic:g}, pragmatic {pragmatic:g}"
+        experiment = run_experiment_with_weights(epistemic, pragmatic, base_output)
+        episode = experiment["results"]["episodes"][0]
+        metrics = experiment["logger"].metrics
+        print(
+            f"{label}: {episode['steps']} steps, final distance {metrics['distance_to_goal'][-1]:.4f}, "
+            f"mean VFE {episode['avg_vfe']:.4f}"
         )
-        
-        experiments[config['name']] = results
-        
-        # Print summary
-        logger = results["logger"]
-        summary = logger.get_summary()
-        print(f"  Final Distance: {summary.get('distance_final', 'N/A'):.4f}")
-        print(f"  Mean VFE: {summary.get('vfe_mean', 'N/A'):.4f}")
-        print(f"  Outputs: {results['output_mgr'].experiment_dir}")
-    
-    # Comparative visualization
-    print("\n" + "="*70)
-    print("Generating comparative visualizations...")
-    
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    
-    # Plot trajectories
-    ax_traj = axes[0, 0]
-    goal = torch.tensor([2.0, 2.0])
-    ax_traj.scatter(goal[0], goal[1], c='red', s=300, marker='*', 
-                   label='Goal', zorder=5)
-    
-    colors = ['blue', 'green', 'orange']
-    for (name, exp), color in zip(experiments.items(), colors):
-        history = exp["history"]
-        observations = torch.stack(history["observations"]).numpy()
-        
-        ax_traj.plot(observations[:, 0], observations[:, 1], 
-                    color=color, linewidth=2, alpha=0.7, label=name)
-        ax_traj.scatter(observations[0, 0], observations[0, 1], 
-                       color=color, s=100, marker='o')
-    
-    ax_traj.set_title("Trajectories Comparison", fontweight='bold')
-    ax_traj.set_xlabel("X Position")
-    ax_traj.set_ylabel("Y Position")
-    ax_traj.legend()
-    ax_traj.grid(True, alpha=0.3)
-    
-    # Plot VFE
-    ax_vfe = axes[0, 1]
-    for (name, exp), color in zip(experiments.items(), colors):
-        history = exp["history"]
-        vfe_values = [v.item() if isinstance(v, torch.Tensor) else v 
-                     for v in history["vfe"]]
-        ax_vfe.plot(vfe_values, color=color, linewidth=2, label=name)
-    
-    ax_vfe.set_title("Variational Free Energy", fontweight='bold')
-    ax_vfe.set_xlabel("Timestep")
-    ax_vfe.set_ylabel("VFE")
-    ax_vfe.legend()
-    ax_vfe.grid(True, alpha=0.3)
-    
-    # Plot distance to goal
-    ax_dist = axes[1, 0]
-    for (name, exp), color in zip(experiments.items(), colors):
-        logger = exp["logger"]
-        if "distance_to_goal" in logger.metrics:
-            distances = logger.metrics["distance_to_goal"]
-            ax_dist.plot(distances, color=color, linewidth=2, label=name)
-    
-    ax_dist.set_title("Distance to Goal", fontweight='bold')
-    ax_dist.set_xlabel("Timestep")
-    ax_dist.set_ylabel("Distance")
-    ax_dist.legend()
-    ax_dist.grid(True, alpha=0.3)
-    
-    # Plot EFE
-    ax_efe = axes[1, 1]
-    for (name, exp), color in zip(experiments.items(), colors):
-        history = exp["history"]
-        efe_values = [e.item() if isinstance(e, torch.Tensor) else e 
-                     for e in history["efe"]]
-        ax_efe.plot(efe_values, color=color, linewidth=2, label=name)
-    
-    ax_efe.set_title("Expected Free Energy", fontweight='bold')
-    ax_efe.set_xlabel("Timestep")
-    ax_efe.set_ylabel("EFE")
-    ax_efe.legend()
-    ax_efe.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    
-    # Save to base output directory
-    comparison_path = base_output / "comparison_summary.png"
-    plt.savefig(comparison_path, dpi=150, bbox_inches='tight')
-    
-    print(f"\n✓ Comparative analysis saved to {comparison_path}")
-    
-    # Print insights
-    print("\n" + "="*70)
-    print("Key Insights:")
-    print("-" * 70)
-    print("• Pure Exploration: Agent explores more but may take longer to reach goal")
-    print("• Balanced: Agent balances information gain with goal-directed behavior")
-    print("• Pure Exploitation: Agent focuses on goal but may miss useful information")
-    print("="*70)
-    print(f"\n✓ All experiment outputs in: {base_output}")
-    print("="*70 + "\n")
+
+        initial = experiment["history"]["observations"][0]
+        positions = torch.stack([initial, *episode["observations"]])
+        color = f"C{index}"
+        trajectory_ax.plot(*positions.T, color=color, label=label)
+        trajectory_ax.scatter(*positions[-1], marker="s", color=color, zorder=3)
+        if index == 0:
+            trajectory_ax.scatter(*initial, marker="o", color="black", label="Start", zorder=4)
+            goal = episode["preferred_observations"][0]
+            trajectory_ax.scatter(*goal, marker="*", color="red", s=120, label="Goal", zorder=4)
+
+        steps = metrics["timesteps"]
+        vfe_ax.plot(steps, metrics["vfe"], color=color)
+        distance_ax.plot(steps, metrics["distance_to_goal"], color=color)
+        efe_ax.plot(steps, metrics["efe"], color=color)
+
+    trajectory_ax.set(title="Position trajectory (square: final position)", xlabel="X", ylabel="Y")
+    trajectory_ax.set_aspect("equal", adjustable="datalim")
+    trajectory_ax.legend(fontsize="small")
+    vfe_ax.set(title="Pre-action variational free energy", xlabel="Decision step", ylabel="VFE")
+    distance_ax.set(title="Post-action distance to goal", xlabel="Decision step", ylabel="Distance")
+    efe_ax.set(
+        title="Weighted expected free energy", xlabel="Decision step", ylabel="Mean candidate EFE"
+    )
+    for ax in fig.axes:
+        ax.grid(alpha=0.3)
+    fig.suptitle(f"Navigation weight sweep: one episode per setting, matched seed {SEED}")
+
+    comparison_path = base_output / COMPARISON_PLOT
+    fig.savefig(comparison_path, dpi=150)
+    plt.close(fig)
+    print(f"Comparison saved to {comparison_path}")
+    print(
+        "These are descriptive traces for one seed. Weighted EFE uses a different objective "
+        "in each setting and is not a cross-setting performance score."
+    )
 
 
 if __name__ == "__main__":
     main()
-

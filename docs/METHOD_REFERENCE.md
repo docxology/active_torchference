@@ -1,4 +1,30 @@
 # Method reference
 
-See the maintained [API reference](API.md) for the current interfaces and the
+See the maintained [API reference](API.md) for current interfaces and the
 [historical method listing](archive/METHOD_REFERENCE.md) for the earlier guide.
+
+## Continuous objectives
+
+- `VariationalFreeEnergy.compute()` takes the model prediction at the belief
+  mean. It returns the negative Gaussian observation log likelihood up to
+  a constant plus `precision_prior` times the diagonal Gaussian KL.
+  `prior_std` determines the prior's spread; the weight does not change it.
+- `PolicyEvaluator.evaluate_policy()` uses shared deterministic cubature
+  points to score each sampled action repeated over the horizon. It rewards
+  a diagonal Gaussian information proxy based on predictive variance and
+  scores goal fit at the predictive mean. It returns horizon sums with
+  shape `[num_rollouts]` and step costs with shape `[horizon, num_rollouts]`,
+  plus diagnostics. `plan()` uses the mean of the horizon sums to update
+  the policy, not the minimum.
+- `ExpectedFreeEnergy.compute()` is a direct calculator, not a rollout. Its
+  explicit `state_entropy` argument is a cost: it reports `epistemic` as
+  `-state_entropy`, so the weighted entropy adds to the total cost. Its
+  `pragmatic` term is the Gaussian goal log likelihood at `predicted_obs`.
+  It does not estimate the planner's information proxy from
+  `predicted_obs_std`.
+
+For the formulas, sampling semantics, and a controlled seeded comparison,
+see [belief and policy updates](BELIEF_AND_POLICY_UPDATES.md). The
+[validation guide](OUTPUT_STRUCTURE.md) links the CPU validators; the
+[manuscript evidence](manuscript/03_evidence.md) distinguishes their plots
+from the archived episode.

@@ -1,26 +1,116 @@
 # API reference
 
-The following interfaces are available from `active_torchference`.
+Import the core interfaces from `active_torchference` and the runner
+and logger from `active_torchference.orchestrators`.
 
 | Interface | Use |
 | --- | --- |
-| `Config(...)` | Set hidden, observation and action dimensions, device, dtype, seed, and inference settings. |
-| `ActiveInferenceAgent(config)` | Use `perceive(observation)`, `plan(preferred_obs)`, and `act(deterministic=False)` separately, or call `step(observation, preferred_obs, deterministic=False)` for the sequence. |
-| `Environment` | Implement `reset()`, `step(action)`, and `get_preferred_observation()`. The bundled environments are continuous, grid, and oscillator simulations. |
+| `Config(...)` | Configure dimensions, device, dtype, seed, and inference settings. |
+| `ActiveInferenceAgent(config)` | Call `perceive(observation)`, `plan(preferred_obs)`, and `act(deterministic=False)` separately, or use `step(observation, preferred_obs, deterministic=False)` to return `(action, info)`. |
+| `Environment` | Implement `reset()`, `step(action)`, and `get_preferred_observation()`. The bundled classes are `ContinuousEnvironment`, `GridWorld`, and `OscillatorEnvironment`. |
 | `BeliefState(config)` | Hold the Gaussian belief mean, log standard deviation, and prior. |
-| `VariationalFreeEnergy`, `ExpectedFreeEnergy` | Evaluate the objective and its component diagnostics. |
+| `VariationalFreeEnergy`, `ExpectedFreeEnergy` | Evaluate the objectives and their component diagnostics. |
 | `PolicyEvaluator` | Produce per-candidate and per-timestep scores through model rollouts. |
-| `OutputManager` | Organize configuration, metrics, episode data, plots, animations, and checkpoints. |
+| `ExperimentRunner(agent, environment, logger=...)` | Use `run_episode(max_steps=...)` for one episode or `run(num_episodes=..., max_steps_per_episode=...)` for a persisted experiment. |
+| `Logger(output_manager=...)`, `OutputManager(...)` | Write and organize the run's artifacts. |
 
-[CPU quick start](QUICKSTART.md) shows a complete call sequence.
-The [update guide](BELIEF_AND_POLICY_UPDATES.md) specifies the scoring shapes
-and the meaning of the diagnostic minimum.
+See [architecture](ARCHITECTURE.md) for the agent/environment interaction
+and [belief and policy updates](BELIEF_AND_POLICY_UPDATES.md) for scoring
+shapes and the meaning of the diagnostic minimum.
+
+## Configuration
+
+`Config` is a dataclass. Dimensions, belief and policy iteration counts,
+`num_rollouts`, and `horizon` must be positive integers. `precision_obs`,
+`precision_state`, `precision_prior`, and `temperature` must be finite and
+strictly positive. Learning rates must be finite and nonnegative; EFE
+weights must be finite. `precision_prior` weights the Gaussian prior KL;
+it does not set a second absolute precision.
+
+`to_dict()` returns a JSON-compatible snapshot of the configuration,
+with the device and dtype represented as strings. `from_dict()` accepts
+that snapshot or a partial dictionary; omitted fields use constructor
+defaults. The `extra` field is for JSON-compatible metadata.
+
+```python
+import json
+
+from active_torchference import Config
+
+config = Config(seed=42, device="cpu", num_rollouts=4)
+text = json.dumps(config.to_dict())
+restored = Config.from_dict(json.loads(text))
+```
+
+By default, constructing a config with a seed, including through
+`from_dict()`, [seeds PyTorch's default RNGs](ARCHITECTURE.md#randomness-and-reproducibility).
+To inspect a saved configuration without restarting those streams, use
+`Config.from_dict(json.loads(text), apply_seed=False)`. This validates
+and retains `seed` without applying it.
+
+## Running an experiment
+
+```python
+from tempfile import mkdtemp
+
+from active_torchference import ActiveInferenceAgent, Config, OscillatorEnvironment, OutputManager
+from active_torchference.orchestrators import ExperimentRunner, Logger
+
+config = Config(seed=42, device="cpu")
+output = OutputManager(
+    output_root=mkdtemp(prefix="torchference-"),
+    experiment_name="trial",
+    exist_ok=False,
+)
+runner = ExperimentRunner(
+    ActiveInferenceAgent(config),
+    OscillatorEnvironment(config),
+    logger=Logger(output_manager=output),
+)
+result = runner.run(
+    num_episodes=1, max_steps_per_episode=3, deterministic=True, verbose=False
+)
+print(output.experiment_dir, result["episodes"][0]["steps"])
+```
+
+For repeated runs with the same descriptive label, use
+`OutputManager.new_run("trial", output_root=...)`. It reserves `trial`
+when available or a unique sibling when the name is already taken.
+
+`run()` returns `{"config": ..., "episodes": [...]}` and writes the
+[run artifacts](OUTPUT_STRUCTURE.md). `run_episode()` returns one episode
+dictionary with `steps`, `done`, `total_vfe`, `total_efe`, `avg_vfe`,
+`avg_efe`, `actions`, `beliefs`, `observations`, and
+`preferred_observations`. Each action and inferred belief corresponds to
+the **pre-step** input; `preferred_observations` logs the goal used for
+that action. The returned `observations` are **post-step**, with no
+initial reset observation. This differs from the observations in
+`agent.get_history()`, which are the inputs to `agent.step()`.
 
 ## Restoring an agent
 
-Create a configuration with `Config.from_dict(checkpoint["config"])`, construct
-an `ActiveInferenceAgent` with it, and call `agent.load_state(checkpoint)`.
-Checkpoints from `agent.save_state()` include the generative and transition
-model weights, posterior, priors and policy tensors. Loading an older checkpoint
-without model weights preserves the target agent's existing model parameters.
-An older configuration without a belief iteration count uses the default.
+Use [the run's `.pt` checkpoint](OUTPUT_STRUCTURE.md) to restore an agent
+on CPU:
+
+```python
+import torch
+
+from active_torchference import ActiveInferenceAgent, Config
+
+checkpoint = torch.load(
+    output.experiment_dir / "checkpoints" / "final_checkpoint.pt",
+    map_location="cpu",
+    weights_only=True,
+)
+agent = ActiveInferenceAgent(Config.from_dict({**checkpoint["config"], "device": "cpu"}))
+agent.load_state(checkpoint)
+```
+
+`agent.save_state()` returns a dictionary containing the config, model
+weights, posterior, priors, and policy state. `agent.load_state()` also
+accepts legacy state dictionaries without model weights, leaving the
+receiving agent's weights unchanged. A legacy config without
+`num_belief_iterations` uses the current constructor default. Checkpoints
+restore agent state, not the simulator state or the RNG position;
+use the original configuration and runner options to replay from the
+start of a run.

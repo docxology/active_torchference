@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "PyTorch-based Active Inference framework with clear action-perception loops"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Active Torchference Contributors"},
 ]
@@ -20,18 +21,25 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
     "torch>=2.0.0",
     "numpy>=1.24.0",
     "matplotlib>=3.7.0",
-    "pytest>=7.4.0",
-    "pytest-cov>=4.1.0",
     "tqdm>=4.65.0",
     "pillow>=10.0.0",
 ]
 
+[project.scripts]
+active-torchference = "active_torchference.cli:main"
+
 [project.optional-dependencies]
+test = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+]
 dev = [
     "pytest>=7.4.0",
     "pytest-cov>=4.1.0",
@@ -47,19 +55,9 @@ Issues = "https://github.com/docxology/active_torchference/issues"
 [tool.setuptools]
 packages = ["active_torchference", "active_torchference.orchestrators"]
 
-[tool.setuptools.package-data]
-active_torchference = ["py.typed"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-python_files = "test_*.py"
-python_classes = "Test*"
-python_functions = "test_*"
-addopts = "-v --strict-markers"
-
 [tool.black]
 line-length = 100
-target-version = ['py311', 'py312']
+target-version = ["py311"]
 
 [tool.mypy]
 python_version = "3.11"

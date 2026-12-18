@@ -9,7 +9,7 @@ Core package for the PyTorch Active Inference framework.
 - `beliefs.py` — `BeliefState` and `GenerativeModel`.
 - `agent.py` — the action-perception loop agent tying beliefs, policy, free energy together.
 - `free_energy.py` — `VariationalFreeEnergy` and expected-free-energy computations.
-- `policy.py` — policy evaluation/selection (softmax over EFE).
+- `policy.py` — continuous action distributions and gradient-based planning that minimizes expected free energy.
 - `environment.py` — abstract `Environment` base plus concrete implementations.
 - `output_manager.py` — unified writer for all experiment artifacts (config/data/visualizations under `output/`).
 - `utils.py` — tensor helpers, Gaussian log-likelihood, KL divergence.
