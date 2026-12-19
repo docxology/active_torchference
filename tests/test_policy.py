@@ -233,6 +233,93 @@ def test_policy_evaluator_update():
     torch.testing.assert_close(evaluator.action_log_std, initial_log_std - 0.1 * grad_log_std)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "rate", "grad_mean", "grad_log_std"),
+    [
+        (torch.float32, 1e38, 4.0, 0.0),
+        (torch.float32, 1e38, 1.0, 4.0),
+        (torch.float32, 1e100, 1.0, 0.0),
+        (torch.float16, 40_000.0, 2.0, 0.0),
+    ],
+    ids=["mean-overflow", "log-scale-overflow", "rate-overflow", "half-storage-overflow"],
+)
+def test_policy_update_rejects_nonfinite_candidates(dtype, rate, grad_mean, grad_log_std):
+    with torch.random.fork_rng(devices=[]):
+        config = Config(action_dim=1, dtype=dtype)
+        evaluator = PolicyEvaluator(
+            config, TransitionModel(config), GenerativeModel(config), ExpectedFreeEnergy()
+        )
+    action_mean, action_log_std = evaluator.action_mean, evaluator.action_log_std
+    initial_mean = torch.full_like(action_mean, 2.0)
+    initial_log_std = torch.full_like(action_log_std, -1.0)
+    evaluator.update_policy((-initial_mean, -initial_log_std), learning_rate=1.0)
+
+    with pytest.raises(FloatingPointError, match="policy update"):
+        evaluator.update_policy(
+            (
+                torch.full_like(action_mean, grad_mean),
+                torch.full_like(action_log_std, grad_log_std),
+            ),
+            learning_rate=rate,
+        )
+
+    assert evaluator.action_mean is action_mean
+    assert evaluator.action_log_std is action_log_std
+    torch.testing.assert_close(action_mean, initial_mean, rtol=0, atol=0)
+    torch.testing.assert_close(action_log_std, initial_log_std, rtol=0, atol=0)
+
+
+def test_deterministic_step_rejects_nonfinite_tempered_scale_and_recovers():
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            horizon=1,
+            num_rollouts=1,
+            num_policy_iterations=1,
+            num_belief_iterations=1,
+            learning_rate_policy=100.0,
+            learning_rate_beliefs=0.0,
+            temperature=16.0,
+            epistemic_weight=0.0,
+        )
+        agent = ActiveInferenceAgent(config)
+        transition = torch.nn.Linear(2, 1, bias=False, dtype=config.dtype)
+        with torch.no_grad():
+            transition.weight.copy_(torch.tensor([[0.0, 1.0]], dtype=config.dtype))
+        agent.transition_model.transition_net = transition
+        agent.generative_model.observation_model = torch.nn.Identity()
+        policy = agent.policy_evaluator
+        action_mean, action_log_std = policy.action_mean, policy.action_log_std
+
+        torch.manual_seed(42)
+        rng_state = torch.random.get_rng_state()
+        sample = 4.0 * torch.randn_like(action_mean)
+        torch.random.set_rng_state(rng_state)
+        # For s' = a, the log-scale gradient is (sample - goal) * sample.
+        # Aim for log_std=88: exp(88) is finite in float32, but 4*exp(88) is not.
+        goal = sample + 88.0 / (config.learning_rate_policy * sample)
+        observation = torch.zeros_like(goal)
+        with pytest.raises(FloatingPointError, match="tempered action standard deviation"):
+            agent.step(observation, goal, deterministic=True)
+
+        torch.testing.assert_close(action_mean, torch.zeros_like(action_mean), rtol=0, atol=0)
+        torch.testing.assert_close(action_log_std, torch.zeros_like(action_log_std), rtol=0, atol=0)
+        assert agent.get_history()["actions"] == []
+
+        config.learning_rate_policy = 0.1
+        torch.random.set_rng_state(rng_state)
+        action, _ = agent.step(observation, goal, deterministic=True)
+
+    expected_mean = config.learning_rate_policy * (goal - sample)
+    assert policy.action_mean is action_mean
+    assert policy.action_log_std is action_log_std
+    torch.testing.assert_close(action, expected_mean)
+    torch.testing.assert_close(action_mean, expected_mean)
+    torch.testing.assert_close(action_log_std, expected_mean * sample)
+
+
 def test_action_temperature_scales_stochastic_dispersion_not_mean():
     """Temperature multiplies variance in both draws without changing the mean."""
     mean = torch.tensor([0.5, -1.0])
@@ -264,10 +351,11 @@ def test_action_temperature_scales_stochastic_dispersion_not_mean():
     ("dtype", "log_std", "temperature", "rtol"),
     [
         (torch.float16, 12.0, 1e-4, 1e-3),
+        (torch.float16, -200.0, 1.0, 0.0),
         (torch.float32, 90.0, 1e-8, 5e-6),
         (torch.float64, 710.0, 1e-8, 1e-12),
     ],
-    ids=["float16", "float32", "float64"],
+    ids=["float16", "scale-underflow", "float32", "float64"],
 )
 def test_action_sampling_applies_temperature_before_exponentiation(
     dtype, log_std, temperature, rtol
@@ -278,9 +366,7 @@ def test_action_sampling_applies_temperature_before_exponentiation(
             config, TransitionModel(config), GenerativeModel(config), ExpectedFreeEnergy()
         )
         mean = torch.tensor([0.5, -1.0], dtype=config.dtype, device=config.device)
-        with torch.no_grad():
-            evaluator.action_mean.copy_(mean)
-            evaluator.action_log_std.fill_(log_std)
+        evaluator.update_policy((-mean, torch.full_like(mean, -log_std)), learning_rate=1.0)
 
         rng_before = torch.random.get_rng_state()
         candidates = evaluator.sample_actions(8)

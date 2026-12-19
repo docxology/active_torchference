@@ -1,20 +1,33 @@
-"""Check the consistency of artifacts from a completed CLI experiment."""
+"""Validate and compare artifacts from completed CLI experiments."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import copy
-from itertools import islice
+from decimal import Decimal
+from itertools import chain, islice, zip_longest
 from math import hypot, isclose, sqrt
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from ._artifacts import Episode, check_checkpoint, evidence_path, read_episode, read_metrics
+from ._artifacts import (
+    Episode,
+    _RecordedFloat,
+    _check_metric_slice,
+    _parse_episode,
+    _read_metric_series,
+    check_checkpoint,
+    evidence_path,
+    read_object,
+)
 from .config import Config
 from .environment import ContinuousEnvironment, GridWorld, OscillatorEnvironment
 
+_CONFIG = "config/config.json"
+_OPTIONS = "metadata/run.json"
+_METRICS = "logs/metrics.json"
 _EPISODE_NAME = re.compile(r"episode_([0-9]+)\.json")
 _PERIODIC_NAME = re.compile(r"episode_([0-9]+)_checkpoint\.pt")
 _CHECKPOINT_INTERVAL = 10
@@ -33,9 +46,9 @@ def _at_path(path: Path) -> Iterator[None]:
         raise
 
 
-def _episode_paths(source: Path, count: int) -> list[Path]:
+def _episode_paths(source: Path, count: int) -> Iterator[Path]:
     directory = source / "data"
-    metadata = source / "metadata" / "run.json"
+    metadata = source / _OPTIONS
     with _at_path(directory):
         directory = evidence_path(source, directory)
     paths: dict[int, Path] = {}
@@ -55,7 +68,7 @@ def _episode_paths(source: Path, count: int) -> list[Path]:
         missing = next(index for index in range(len(paths) + 1) if index not in paths)
         path = directory / f"episode_{missing:04d}.json"
         raise ValueError(f"{path}: missing episode file required by {metadata}")
-    return [paths[index] for index in range(len(paths))]
+    return (paths[index] for index in range(count))
 
 
 def _checkpoint_paths(source: Path, count: int) -> Iterator[tuple[Path, int]]:
@@ -81,22 +94,83 @@ def _checkpoint_paths(source: Path, count: int) -> Iterator[tuple[Path, int]]:
     yield directory / _FINAL_CHECKPOINT, count - 1
 
 
-def _same_checkpoint_value(left: Any, right: Any) -> bool:
-    if isinstance(left, dict):
-        return (
-            isinstance(right, dict)
-            and left.keys() == right.keys()
-            and all(_same_checkpoint_value(value, right[key]) for key, value in left.items())
-        )
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, torch.Tensor):
-        return left.dtype == right.dtype and torch.equal(left, right)
-    if isinstance(left, (list, tuple)):
-        return len(left) == len(right) and all(
-            _same_checkpoint_value(a, b) for a, b in zip(left, right)
-        )
-    return left == right
+def _decimal_key(token: str) -> tuple[str, int]:
+    mantissa, _, exponent_text = token.lower().partition("e")
+    whole, _, fraction = mantissa.removeprefix("-").partition(".")
+    digits = (whole + fraction).lstrip("0")
+    if not digits:
+        return "", 0
+    coefficient = digits.rstrip("0")
+    # Keep even extreme underflowing exponents exact, outside Decimal's scale range.
+    exponent = int(Decimal(exponent_text)) if exponent_text else 0
+    power = exponent + len(digits) - len(coefficient) - len(fraction)
+    return ("-" + coefficient if mantissa.startswith("-") else coefficient), power
+
+
+def _first_difference(left: Any, right: Any) -> str | None:
+    """Return a JSON Pointer to an unequal value, or None for equality."""
+    missing = object()
+
+    def object_children(a: dict, b: dict) -> Iterator[tuple[Any, tuple[Any, Any]]]:
+        for key in sorted(a.keys() | b.keys(), key=str):
+            yield key, (a.get(key, missing), b.get(key, missing))
+
+    # Keep one child iterator per depth, not a frame for every sibling.
+    stack: list[Iterator[tuple[Any, tuple[Any, Any]]]] = [iter(((None, (left, right)),))]
+    path: list[Any] = [None]
+    while stack:
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+            path.pop()
+            continue
+        path[-1], (left, right) = child
+        if isinstance(left, dict) and isinstance(right, dict):
+            children = object_children(left, right)
+        elif isinstance(left, torch.Tensor) and isinstance(right, torch.Tensor):
+            if not (
+                left.shape == right.shape and left.dtype == right.dtype and torch.equal(left, right)
+            ):
+                break
+            continue
+        elif left is missing or right is missing or type(left) is not type(right):
+            break
+        elif isinstance(left, (list, tuple)):
+            children = enumerate(zip_longest(left, right, fillvalue=missing))
+        else:
+            if isinstance(left, _RecordedFloat):
+                equal = left == right and (
+                    left.token == right.token
+                    or _decimal_key(left.token) == _decimal_key(right.token)
+                )
+            else:
+                equal = left == right
+            if not equal:
+                break
+            continue
+        stack.append(children)
+        path.append(None)
+    else:
+        return None
+
+    # Escape and join only the differing path; the synthetic root has no token.
+    return "".join(
+        f"/{str(token).replace('~', '~0').replace('/', '~1')}" for token in islice(path, 1, None)
+    )
+
+
+def _check_checkpoint_agreement(
+    state: dict[str, Any], previous: tuple[Path, int, dict[str, Any]], index: int
+) -> None:
+    previous_path, previous_index, expected = previous
+    same_episode = index == previous_index
+    try:
+        pointer = _first_difference(state if same_episode else state["models"], expected)
+    except (RuntimeError, TypeError) as exc:
+        raise ValueError(f"cannot compare checkpoint with {previous_path}: {exc}") from exc
+    if pointer is not None:
+        field = "state" if same_episode else "models"
+        raise ValueError(f"checkpoint {field} disagrees with {previous_path}")
 
 
 def _grid_predecessor(
@@ -132,14 +206,21 @@ def _grid_predecessor(
     return undo(x, dx), undo(y, dy)
 
 
-def _check_trajectories(
-    environment: ContinuousEnvironment | GridWorld | OscillatorEnvironment,
-    paths: list[Path],
-    episodes: list[Episode],
-    metrics_path: Path,
-    distances: list[float],
-    runner_cap: int,
-) -> None:
+def _trajectory_checker(
+    config: Config, options: dict[str, Any], metrics_path: Path, distances: list[float]
+) -> Callable[[Path, Episode, int], None]:
+    # An episode has backed the dimensions. Copy config without applying its seed.
+    cpu = copy(config)
+    cpu.device = torch.device("cpu")
+    environment: ContinuousEnvironment | GridWorld | OscillatorEnvironment
+    name = options["environment"]
+    if name == "grid":
+        environment = GridWorld(cpu)
+    elif name == "oscillator":
+        environment = OscillatorEnvironment(cpu, noise_std=0)
+    else:
+        environment = ContinuousEnvironment(cpu, noise_std=0)
+
     grid = isinstance(environment, GridWorld)
     oscillator = isinstance(environment, OscillatorEnvironment)
     continuous = isinstance(environment, ContinuousEnvironment)
@@ -158,9 +239,9 @@ def _check_trajectories(
     # The oscillator computes its preferred goal in Python before casting to dtype.
     goal_tolerance = 2 * torch.finfo(torch.float64).eps
     metrics_ref = f" (see {metrics_path})" if continuous else ""
-    cap = min(environment.max_steps, runner_cap)
-    offset = 0
-    for path, episode in zip(paths, episodes, strict=True):
+    cap = min(environment.max_steps, options["max_steps_per_episode"])
+
+    def check(path: Path, episode: Episode, offset: int) -> None:
         if episode.steps > cap:
             raise ValueError(
                 f"{path}: {episode.steps} steps exceeds the episode step limit of {cap}"
@@ -191,16 +272,23 @@ def _check_trajectories(
             if continuous:
                 # Both distances are post-action. The reset and noisy observations
                 # do not establish the underlying position, but the goal is fixed.
-                if step and distance != (previous := distances[offset + step - 1]):
+                if step:
+                    previous = distances[offset + step - 1]
                     movement = hypot(*(0.1 * value for value in islice(action, action_axes)))
                     change = abs(distance - previous)
                     # Account for rounding in the position update and both norms.
                     # Position magnitude is bounded by distance plus goal magnitude.
                     tolerance = position_roundoff + roundoff * distance + roundoff * previous
-                    if movement == 0 or change - movement > tolerance:
+                    if (movement == 0 and change != 0) or change - movement > tolerance:
                         raise ValueError(
                             f"{metrics_path}: {path.name} step {step}: distance_to_goal "
                             f"changes by {change}, more than allowed by movement norm {movement}"
+                        )
+                    limit = distance + previous
+                    if movement - limit > tolerance:
+                        raise ValueError(
+                            f"{metrics_path}: {path.name} step {step}: movement norm {movement} "
+                            f"exceeds the sum of consecutive distance_to_goal values {limit}"
                         )
                 done = distance < 0.1 or step + 1 >= environment.max_steps
             else:
@@ -247,71 +335,113 @@ def _check_trajectories(
                 raise ValueError(
                     f"{path}: step {step}: episode stops before the goal or step limit{metrics_ref}"
                 )
-        offset += episode.steps
+
+    return check
 
 
-def verify_run(source: Path, config: Config, options: dict[str, Any]) -> dict[str, Any]:
-    """Validate a run with prevalidated saved settings, returning its raw metrics."""
-    name = options["environment"]
-    paths = _episode_paths(source, options["episodes"])
+def _run_artifacts(
+    source: Path, config: Config, options: dict[str, Any], *, preserve_decimals: bool = False
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield evidence in comparison order; exhaustion completes validation."""
     saved_config = config.to_dict()
-    episodes: list[Episode] = []
-    for path in paths:
-        with _at_path(path):
-            episodes.append(read_episode(evidence_path(source, path), saved_config))
+    yield _CONFIG, saved_config
+    yield _OPTIONS, options
 
-    metrics_path = source / "logs" / "metrics.json"
+    count = options["episodes"]
+    paths = _episode_paths(source, count)
+    metrics_path = source / _METRICS
     with _at_path(metrics_path):
-        metrics = read_metrics(evidence_path(source, metrics_path), episodes)
+        metrics = _read_metric_series(
+            evidence_path(source, metrics_path), preserve_decimals=preserve_decimals
+        )
         if metrics["custom"]:
             raise ValueError("custom metrics must be empty for a CLI run")
         if unexpected := metrics.keys() - {"timesteps", "vfe", "efe", "distance_to_goal", "custom"}:
             raise ValueError(f"unexpected CLI metrics: {', '.join(sorted(unexpected))}")
+    yield _METRICS, metrics
 
-    # Shapes are now backed by evidence. A shallow copy changes placement without
-    # reconstructing the config (which would apply its saved seed).
-    cpu = copy(config)
-    cpu.device = torch.device("cpu")
-    environment: ContinuousEnvironment | GridWorld | OscillatorEnvironment
-    if name == "grid":
-        environment = GridWorld(cpu)
-    elif name == "oscillator":
-        environment = OscillatorEnvironment(cpu, noise_std=0)
-    else:
-        environment = ContinuousEnvironment(cpu, noise_std=0)
-    _check_trajectories(
-        environment,
-        paths,
-        episodes,
-        metrics_path,
-        metrics["distance_to_goal"],
-        options["max_steps_per_episode"],
-    )
-
-    previous_path = previous_index = previous_state = None
-    for path, index in _checkpoint_paths(source, len(episodes)):
+    checkpoints = _checkpoint_paths(source, count)
+    next_checkpoint = next(checkpoints, None)
+    previous = None
+    check_trajectory = None
+    offset = 0
+    for index, path in enumerate(paths):
         with _at_path(path):
-            state = check_checkpoint(
-                evidence_path(source, path),
-                saved_config,
-                episodes[index],
-                deterministic=options["deterministic"],
+            raw_episode = read_object(
+                evidence_path(source, path), preserve_decimals=preserve_decimals
             )
-            if previous_state is not None:
-                # CLI runs never update model weights. At the very same episode
-                # the periodic and final saves must agree on the rest as well.
-                same_episode = index == previous_index
-                try:
-                    matches = _same_checkpoint_value(
-                        state if same_episode else state["models"],
-                        previous_state if same_episode else previous_state["models"],
-                    )
-                except RuntimeError as exc:
-                    raise ValueError(
-                        f"cannot compare checkpoint with {previous_path}: {exc}"
-                    ) from exc
-                if not matches:
-                    field = "state" if same_episode else "models"
-                    raise ValueError(f"checkpoint {field} disagrees with {previous_path}")
-        previous_path, previous_index, previous_state = path, index, state
+            episode = _parse_episode(raw_episode, saved_config)
+        with _at_path(metrics_path):
+            end = _check_metric_slice(metrics, episode, index, offset, final=index + 1 == count)
+        if check_trajectory is None:
+            check_trajectory = _trajectory_checker(
+                config, options, metrics_path, metrics["distance_to_goal"]
+            )
+        check_trajectory(path, episode, offset)
+        offset = end
+        yield path.relative_to(source).as_posix(), raw_episode
+        del raw_episode
+
+        while next_checkpoint is not None and next_checkpoint[1] == index:
+            checkpoint_path, _ = next_checkpoint
+            with _at_path(checkpoint_path):
+                state = check_checkpoint(
+                    evidence_path(source, checkpoint_path),
+                    saved_config,
+                    episode,
+                    deterministic=options["deterministic"],
+                )
+                if previous is not None:
+                    _check_checkpoint_agreement(state, previous, index)
+
+            next_checkpoint = next(checkpoints, None)
+            if next_checkpoint is None:
+                previous = None
+            else:
+                # CLI runs never update weights. Keep the full state only for
+                # a periodic and final checkpoint from the same episode.
+                previous = (
+                    checkpoint_path,
+                    index,
+                    state if next_checkpoint[1] == index else state["models"],
+                )
+            yield checkpoint_path.relative_to(source).as_posix(), state
+            del state
+        del episode
+
+
+def verify_run(source: Path, config: Config, options: dict[str, Any]) -> dict[str, Any]:
+    """Validate a run with prevalidated saved settings, returning its raw metrics."""
+    records = _run_artifacts(source, config, options)
+    metrics = next(value for artifact, value in records if artifact == _METRICS)
+    for record in records:
+        del record
     return metrics
+
+
+def compare_runs(
+    left: tuple[Path, Config, dict[str, Any]], right: tuple[Path, Config, dict[str, Any]]
+) -> dict[str, str] | None:
+    """Validate both runs and report the first semantic difference, if any."""
+    left_records = _run_artifacts(*left, preserve_decimals=True)
+    right_records = _run_artifacts(*right, preserve_decimals=True)
+    difference = None
+    while (record := next(left_records, None)) is not None:
+        artifact, left_value = record
+        # Once the run options match, both traversals have the same paths.
+        right_value = next(right_records)[1]
+        try:
+            pointer = _first_difference(left_value, right_value)
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(
+                f"{left[0] / artifact}: cannot compare with {right[0] / artifact}: {exc}"
+            ) from exc
+        del record, left_value, right_value
+        if pointer is not None:
+            difference = {"artifact": artifact, "pointer": pointer}
+            break
+
+    # Finish validation even if a difference was found before either run ended.
+    for record in chain(left_records, right_records):
+        del record
+    return difference

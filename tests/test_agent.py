@@ -1,7 +1,9 @@
 """Tests for Active Inference agent."""
 
 import json
-from collections import namedtuple
+from collections import defaultdict, namedtuple
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -395,7 +397,16 @@ def test_agent_history_keeps_independent_snapshots(agent):
 
 
 def test_agent_history_snapshots_tuples_with_reused_planner_storage():
-    PolicyDiagnostic = namedtuple("PolicyDiagnostic", ("maximum", "scores"))
+    PolicyDiagnosticFields = namedtuple("PolicyDiagnosticFields", ("maximum", "scores"))
+
+    class PolicyDiagnostic(PolicyDiagnosticFields):
+        def __new__(cls, *, maximum, score):
+            return super().__new__(cls, maximum, (score,))
+
+        def __init__(self, *, maximum, score):
+            self.display_score = score
+            self.details = SimpleNamespace(score=score)
+
     scratch = torch.zeros((), requires_grad=True).clone()
 
     class ReusingPlannerAgent(ActiveInferenceAgent):
@@ -403,7 +414,11 @@ def test_agent_history_snapshots_tuples_with_reused_planner_storage():
             info = super().plan(preferred_obs)
             with torch.no_grad():
                 scratch.copy_(info["efe"])
-            diagnostic = PolicyDiagnostic(torch.max(info["efe_per_policy"], dim=0), (scratch,))
+            diagnostic = PolicyDiagnostic(
+                maximum=torch.max(info["efe_per_policy"], dim=0), score=scratch
+            )
+            diagnostic.display_score = diagnostic.display_score + 1
+            diagnostic.details.source = "planner"
             info["efe_components"] = [
                 *info["efe_components"],
                 {"diagnostic": ("planning_score", diagnostic)},
@@ -418,19 +433,25 @@ def test_agent_history_snapshots_tuples_with_reused_planner_storage():
 
     assert not torch.equal(first["efe"], second["efe"])
     assert scratch.requires_grad and scratch.grad_fn is not None
-    for info in (first, second):
-        maximum = info["efe_components"][-1]["diagnostic"][1].maximum
-        maximum.values.add_(7)
-        maximum.indices.add_(7)
+    with torch.no_grad():
+        scratch.add_(7)
+        for info in (first, second):
+            diagnostic = info["efe_components"][-1]["diagnostic"][1]
+            diagnostic.display_score.add_(7)
+            diagnostic.details.source = "mutated"
+            diagnostic.maximum.values.add_(7)
+            diagnostic.maximum.indices.add_(7)
 
-    for components, info in zip(
-        agent.get_history()["efe_components"], (first, second), strict=True
-    ):
+    history = agent.get_history()
+    assert all(len(values) == 2 for values in history.values())
+    for components, info in zip(history["efe_components"], (first, second), strict=True):
         entry = components[-1]["diagnostic"]
         assert type(entry) is tuple
         label, diagnostic = entry
         assert label == "planning_score"
         assert type(diagnostic) is PolicyDiagnostic
+        assert type(diagnostic.details) is SimpleNamespace
+        assert diagnostic.details.source == "planner"
         assert type(diagnostic.scores) is tuple
         (score,) = diagnostic.scores
         maximum = diagnostic.maximum
@@ -438,12 +459,87 @@ def test_agent_history_snapshots_tuples_with_reused_planner_storage():
         assert type(maximum) is type(expected_maximum)
         for snapshot, expected in (
             (score, info["efe"]),
+            (diagnostic.details.score, info["efe"]),
+            (diagnostic.display_score, info["efe"] + 1),
             (maximum.values, expected_maximum.values),
             (maximum.indices, expected_maximum.indices),
         ):
             assert snapshot.device.type == "cpu"
             assert not snapshot.requires_grad and snapshot.grad_fn is None
             torch.testing.assert_close(snapshot, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bind_keyword", [False, True], ids=["arg", "keyword"])
+def test_agent_history_snapshots_tensor_in_diagnostic_default_factory(bind_keyword):
+    observation = torch.tensor([1.0, 2.0], requires_grad=True)
+
+    class DiagnosticAgent(ActiveInferenceAgent):
+        def plan(self, preferred_obs):
+            info = super().plan(preferred_obs)
+            score = observation.square()
+            factory = (
+                partial(torch.zeros_like, input=score)
+                if bind_keyword
+                else partial(torch.zeros_like, score)
+            )
+            info["efe_components"].append(defaultdict(factory, {"label": "ready"}))
+            return info
+
+    def bound_score(diagnostic):
+        factory = diagnostic.default_factory
+        return factory.keywords["input"] if bind_keyword else factory.args[0]
+
+    agent = DiagnosticAgent(
+        Config(num_belief_iterations=1, num_policy_iterations=1, num_rollouts=2, horizon=1)
+    )
+    _, info = agent.step(observation, torch.tensor([1.5, 2.5]))
+    original = info["efe_components"][-1]
+    score = bound_score(original)
+    assert score.requires_grad and score.grad_fn is not None
+    with torch.no_grad():
+        score.fill_(99)
+    original["label"] = "changed"
+
+    snapshot = agent.get_history()["efe_components"][0][-1]
+    assert snapshot["label"] == "ready"
+    archived_score = bound_score(snapshot)
+    assert archived_score.device.type == "cpu"
+    assert not archived_score.requires_grad and archived_score.grad_fn is None
+    torch.testing.assert_close(archived_score, observation.detach().square(), rtol=0, atol=0)
+    torch.testing.assert_close(snapshot["missing"], torch.zeros_like(observation), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failure_in_record_state", [False, True], ids=["tensor", "record-state"])
+def test_failed_diagnostic_snapshot_keeps_history_columns_aligned(failure_in_record_state):
+    DiagnosticFields = namedtuple("DiagnosticFields", ("score",))
+
+    class Diagnostic(DiagnosticFields):
+        def __init__(self, score):
+            self.display_score = score
+
+    class DiagnosticAgent(ActiveInferenceAgent):
+        def plan(self, preferred_obs):
+            info = super().plan(preferred_obs)
+            if preferred_obs[0] < 0:
+                unsupported = torch.empty((), device="meta")
+                if failure_in_record_state:
+                    diagnostic = Diagnostic(info["efe"])
+                    diagnostic.display_score = unsupported
+                else:
+                    diagnostic = unsupported
+                info["efe_components"].append({"diagnostic": diagnostic})
+            return info
+
+    agent = DiagnosticAgent(
+        Config(num_belief_iterations=1, num_policy_iterations=1, num_rollouts=2, horizon=1)
+    )
+    observation = torch.tensor([1.0, 2.0])
+    agent.step(observation, torch.tensor([1.5, 2.5]))
+
+    with pytest.raises(NotImplementedError, match="Cannot copy out of meta tensor"):
+        agent.step(observation, torch.tensor([-1.0, 0.0]))
+
+    assert all(len(values) == 1 for values in agent.get_history().values())
 
 
 @pytest.mark.parametrize("name", ["observation", "preferred_obs"])

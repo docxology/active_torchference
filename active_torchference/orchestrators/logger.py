@@ -86,7 +86,6 @@ class _OutputState(Enum):
     RUN_ENDED = auto()
     STANDALONE_PENDING = auto()
     STANDALONE = auto()
-    STANDALONE_METADATA = auto()
 
 
 class Logger:
@@ -115,6 +114,7 @@ class Logger:
         self._run_name = output_manager.experiment_name
         self._set_output_manager(output_manager)
         self._output_state = _OutputState.AVAILABLE
+        self._prepared_run_metadata = False
         self._reset_metrics()
 
     def _set_output_manager(self, output_manager: OutputManager) -> None:
@@ -128,22 +128,33 @@ class Logger:
     def _rotate_output(self) -> None:
         output = self.output_manager
         self._set_output_manager(output.new_run(self._run_name, output_root=output.output_root))
+        self._prepared_run_metadata = False
 
     def _output_path(self, category: str, filename: str) -> Path:
-        if self._output_state is _OutputState.STANDALONE_PENDING:
+        state = self._output_state
+        if state is _OutputState.STANDALONE_PENDING or (
+            state is _OutputState.AVAILABLE and self._has_unprepared_metadata()
+        ):
             _validate_basename(filename, "Output filename")
             self._rotate_output()
-            self._output_state = _OutputState.STANDALONE
+            if state is _OutputState.STANDALONE_PENDING:
+                self._output_state = _OutputState.STANDALONE
         return self.output_manager.get_path(category, filename)
 
     def _reset_metrics(self) -> None:
         self.metrics = {"timesteps": [], "vfe": [], "efe": [], "distance_to_goal": [], "custom": {}}
         self.episode_count = 0
 
+    def _has_unprepared_metadata(self) -> bool:
+        # Inspect entries without dereferencing run.json, including a dangling link.
+        return any(
+            entry.name != "run.json" or not self._prepared_run_metadata
+            for entry in self.output_manager.metadata_dir.iterdir()
+        )
+
     def _has_run_artifacts(self) -> bool:
         output = self.output_manager
-        # Metadata alone may have been written in preparation for the first run.
-        return any(
+        return self._has_unprepared_metadata() or any(
             any(directory.iterdir())
             for directory in (
                 output.config_dir,
@@ -162,11 +173,11 @@ class Logger:
             in (
                 _OutputState.RUN_ENDED,
                 _OutputState.STANDALONE_PENDING,
-                _OutputState.STANDALONE_METADATA,
             )
             or self._has_run_artifacts()
         ):
             self._rotate_output()
+        self._prepared_run_metadata = False
         self._reset_metrics()
         self._output_state = _OutputState.RUNNING
         try:
@@ -274,8 +285,7 @@ class Logger:
         """Save run options to metadata/run.json."""
         path = self._output_path("metadata", "run.json")
         self._write_json(path, options)
-        if self._output_state is _OutputState.STANDALONE:
-            self._output_state = _OutputState.STANDALONE_METADATA
+        self._prepared_run_metadata = self._output_state is _OutputState.AVAILABLE
 
     def _write_json(self, path: Path, value: Any):
         with _atomic_output(path) as output:

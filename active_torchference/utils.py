@@ -74,19 +74,45 @@ def softmax(x: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         raise ValueError("temperature must be finite and positive")
     if not x.is_floating_point() and not x.is_complex():
         x = x.to(dtype=torch.get_default_dtype())
+    needs_grad = x.requires_grad and torch.is_grad_enabled()
     result_dtype = x.dtype
     widen = result_dtype in _LOW_PRECISION_DTYPES
-    # Backward also needs the wider probabilities: a rounded 1 loses the
-    # winning logit's derivative even when the other probabilities are nonzero.
+    if temperature == 1.0 and not needs_grad and not widen:
+        return torch.softmax(x, dim=-1, dtype=result_dtype)
+
+    # Forward-mode tangents also need working precision, even without reverse-mode gradients.
     if widen:
         x = x.float()
-    if temperature != 1.0:
-        if temperature < 1.0 and x.numel():
-            # Shift before magnifying so finite maxima cannot overflow.
-            x = x - x.detach().amax(dim=-1, keepdim=True)
+
+    if temperature > 1.0:
+        # Scale first so subtracting opposite extremes cannot discard a tail
+        # that becomes representable at high temperature.
         x = x / temperature
+    maximum = None
+    if (needs_grad or temperature < 1.0) and x.numel():
+        # Center before sharpening, but don't center the forward tangent: doing so
+        # can overflow even when the softmax derivative is representable.
+        shift_logits = torch.autograd.forward_ad.unpack_dual(x).primal if needs_grad else x.detach()
+        maximum = shift_logits.amax(dim=-1, keepdim=True)
+        x = x - maximum
+    if temperature < 1.0:
+        x = x / temperature
+
     probabilities = torch.softmax(x, dim=-1)
-    return probabilities.to(dtype=result_dtype) if widen else probabilities
+    result = probabilities.to(dtype=result_dtype) if widen else probabilities
+    if needs_grad and maximum is not None:
+        # Correct the winner gradient only if the maxima have the same rounded
+        # probabilities they would have without a nonzero tail. Otherwise the
+        # native backward's rounding residual should not reach the maximum.
+        with torch.no_grad():
+            winners = x == 0
+            winner_count = winners.sum(dim=-1, keepdim=True, dtype=probabilities.dtype)
+            peak_without_tail = winner_count.reciprocal().to(dtype=result_dtype)
+            peak = result.amax(dim=-1, keepdim=True)
+            has_tail = (~winners & (probabilities > 0)).any(dim=-1, keepdim=True)
+            detach_maximum = (peak != peak_without_tail) | ~has_tail
+        maximum.register_hook(lambda gradient: gradient.masked_fill(detach_maximum, 0.0))
+    return result
 
 
 def kl_divergence_gaussian(

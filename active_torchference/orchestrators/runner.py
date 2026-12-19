@@ -1,16 +1,14 @@
 """Experiment runner for Active Inference."""
 
-from collections import deque
-from copy import deepcopy
 from numbers import Integral
-from types import FunctionType, ModuleType
 from typing import Any, Callable, Dict, Optional
 
 import torch
 from tqdm import tqdm
 
-from active_torchference.config import Config
+from active_torchference._snapshots import _callback_snapshot
 from active_torchference.agent import ActiveInferenceAgent
+from active_torchference.config import Config
 from active_torchference.environment import Environment
 from active_torchference.orchestrators.logger import Logger
 
@@ -20,40 +18,11 @@ def _validate_positive_integer(value: int, name: str) -> None:
         raise ValueError(f"{name} must be a positive integer")
 
 
-def _callback_snapshot(payload: Any) -> Any:
-    # deepcopy cannot clone tensors attached to an autograd graph.
-    memo: Dict[int, Any] = {}
-    seen = set()
-    pending = [payload]
-    while pending:
-        value = pending.pop()
-        identity = id(value)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        if isinstance(value, torch.Tensor):
-            memo[identity] = value.detach().clone()
-        elif isinstance(value, dict):
-            pending.extend(value)
-            pending.extend(value.values())
-        elif isinstance(value, (list, tuple, set, frozenset)):
-            pending.extend(value)
-        elif not isinstance(value, (type, FunctionType, ModuleType)):
-            if isinstance(value, deque):
-                pending.extend(value)
-                if type(value) is deque:
-                    continue
-            # Read default instance state, including slots, without invoking custom hooks.
-            state = object.__getstate__(value)
-            if isinstance(state, tuple):
-                attributes, slots = state
-                if attributes is not None:
-                    pending.append(attributes)
-                pending.extend(slots.values())
-            elif state is not None:
-                pending.append(state)
-
-    return deepcopy(payload, memo)
+def _snapshot_observation(observation: torch.Tensor) -> torch.Tensor:
+    if observation.requires_grad and not torch.is_grad_enabled():
+        with torch.enable_grad():
+            return observation.clone()
+    return observation.clone()
 
 
 class ExperimentRunner:
@@ -124,7 +93,8 @@ class ExperimentRunner:
         """
         _validate_positive_integer(max_steps, "max_steps")
         self.logger._start_episode()
-        observation = self.environment.reset()
+        # Goal lookup may overwrite the environment's observation buffer.
+        observation = _snapshot_observation(self.environment.reset())
         self.agent.reset()
 
         episode_data = {
@@ -156,6 +126,10 @@ class ExperimentRunner:
                 done = bool(done)
                 env_info = {**env_info, "done": done}
 
+            if not done and step + 1 < max_steps:
+                # Isolate the next perception input from buffer reuse and the archive.
+                observation = _snapshot_observation(observation)
+
             episode_data["total_vfe"] += agent_info["vfe"].item()
             episode_data["total_efe"] += agent_info["efe"].item()
             episode_data["steps"] = step + 1
@@ -186,6 +160,8 @@ class ExperimentRunner:
         render: bool = False,
         save_every: int = 10,
         verbose: bool = True,
+        *,
+        retain_episodes: bool = True,
     ) -> Dict[str, Any]:
         """
         Run multiple episodes with fresh metrics and persist their artifacts.
@@ -197,6 +173,8 @@ class ExperimentRunner:
             render: Render environment.
             save_every: Save checkpoint every N episodes.
             verbose: Show progress bar.
+            retain_episodes: Include episode data in the returned results. Episodes are
+                persisted and callbacks run even when the returned list is empty.
 
         Returns:
             Experiment results summary.
@@ -217,7 +195,8 @@ class ExperimentRunner:
                 episode_data = self.run_episode(
                     max_steps=max_steps_per_episode, deterministic=deterministic, render=render
                 )
-                results["episodes"].append(episode_data)
+                if retain_episodes:
+                    results["episodes"].append(episode_data)
                 self.logger.log_episode(episode, episode_data)
 
                 for callback in self.episode_callbacks:
@@ -236,6 +215,7 @@ class ExperimentRunner:
                             "efe": f"{episode_data['avg_efe']:.3f}",
                         }
                     )
+                del episode_data  # Release the loop's reference before starting the next episode.
 
             self.logger.save_agent_state(self.agent, checkpoint_name="final")
             self.logger.save_metrics()

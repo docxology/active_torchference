@@ -150,13 +150,18 @@ check-wheel:
 			--output-root "$$scratch/runs" --name wheel-smoke > summary.json; \
 		"$$cli" --verify "$$original" > verified.json; \
 		"$$cli" --replay "$$original" --output-root "$$scratch/replays" --name wheel-replay > replay-summary.json; \
+		"$$cli" --compare "$$original" "$$replay" > comparison.json; \
 		"$$python" -I -c 'import json, sys; from pathlib import Path; \
 		    run, verified, replay = (json.loads(Path(name).read_text()) for name in ("summary.json", "verified.json", "replay-summary.json")); \
 		    assert (run["episodes"], run["total_steps"], run["seed"]) == (1, 3, 42), run; \
 		    assert Path(run.pop("experiment_dir")).samefile(sys.argv[1]), run; \
 		    assert Path(verified.pop("experiment_dir")).samefile(sys.argv[1]), verified; \
 		    assert Path(replay.pop("experiment_dir")).samefile(sys.argv[2]), replay; \
-		    assert verified.pop("verified") is True and verified == run == replay, (run, verified, replay)' "$$original" "$$replay"; \
+		    assert verified.pop("verified") is True and verified == run == replay, (run, verified, replay); \
+		    comparison = json.loads(Path("comparison.json").read_text()); \
+		    assert comparison["equal"] is True and comparison["first_difference"] is None, comparison; \
+		    assert Path(comparison["left"]).samefile(sys.argv[1]), comparison; \
+		    assert Path(comparison["right"]).samefile(sys.argv[2]), comparison' "$$original" "$$replay"; \
 		cmp "$$original/logs/metrics.json" "$$replay/logs/metrics.json"; \
 		cmp "$$original/data/episode_0000.json" "$$replay/data/episode_0000.json" ); \
 	( cd "$$scratch/checks"; \

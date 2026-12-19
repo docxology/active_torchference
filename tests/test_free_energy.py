@@ -198,21 +198,30 @@ def test_efe_compute_with_explicit_state_entropy_cost():
     torch.testing.assert_close(higher_entropy, torch.tensor(5.0))
 
 
-def test_efe_explicit_entropy_ignores_spread_and_preserves_diagnostic_dtypes():
+@pytest.mark.parametrize(
+    ("entropy_value", "costs", "result_dtype", "entropy_gradient"),
+    [
+        ([0.25, 0.5], [6.5, 7.0], torch.float64, 2.0),
+        (0.25, [6.5, 6.5], torch.float16, 4.0),
+    ],
+)
+def test_efe_explicit_entropy_ignores_spread_and_preserves_diagnostic_dtypes(
+    entropy_value, costs, result_dtype, entropy_gradient
+):
     efe = ExpectedFreeEnergy(epistemic_weight=2.0, pragmatic_weight=3.0, precision_obs=4.0)
     predicted = torch.ones((2, 1), dtype=torch.float16)
     std = torch.full_like(predicted, math.nan, requires_grad=True)
     preferred = predicted.new_zeros(1)
-    entropy = torch.tensor([0.25, 0.5], dtype=torch.float64, requires_grad=True)
+    entropy = torch.tensor(entropy_value, dtype=torch.float64, requires_grad=True)
 
     total, components = efe.compute(predicted, std, preferred, state_entropy=entropy)
     total.sum().backward()
 
-    torch.testing.assert_close(total, entropy.new_tensor([6.5, 7.0]))
+    torch.testing.assert_close(total, torch.tensor(costs, dtype=result_dtype))
     torch.testing.assert_close(components["epistemic"], -entropy.detach())
     torch.testing.assert_close(components["pragmatic"], predicted.new_full((2,), -2.0))
     torch.testing.assert_close(components["efe"], total)
-    torch.testing.assert_close(entropy.grad, entropy.new_full((2,), 2.0))
+    torch.testing.assert_close(entropy.grad, torch.full_like(entropy, entropy_gradient))
     assert std.grad is None
     assert not any(component.requires_grad for component in components.values())
 
@@ -284,6 +293,24 @@ def test_efe_weights_tiny_float16_information_before_narrowing(
     torch.testing.assert_close(
         gradient, std.new_tensor([[0.0], [-16.0 * spread / (1 + spread**2)]])
     )
+
+
+@pytest.mark.parametrize("spread_dtype", [torch.bfloat16, torch.float32])
+def test_efe_promotes_spread_before_squaring(spread_dtype):
+    efe = ExpectedFreeEnergy()
+    spread = 2.0**-75
+    std = torch.tensor([[0.0], [spread]], dtype=spread_dtype, requires_grad=True)
+    predicted = torch.zeros((2, 1), dtype=torch.float64)
+
+    total, components = efe.compute(predicted, std, torch.zeros_like(predicted))
+    (gradient,) = torch.autograd.grad(total.sum(), std)
+
+    expected = predicted.new_tensor([0.0, -(2.0**-151)])
+    torch.testing.assert_close(total, expected, rtol=1e-7, atol=0.0)
+    torch.testing.assert_close(components["efe"], expected, rtol=1e-7, atol=0.0)
+    torch.testing.assert_close(components["epistemic"], std.new_zeros(2), rtol=0.0, atol=0.0)
+    torch.testing.assert_close(components["pragmatic"], predicted.new_zeros(2))
+    torch.testing.assert_close(gradient, std.new_tensor([[0.0], [-spread]]), rtol=0.0, atol=0.0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

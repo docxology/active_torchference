@@ -24,6 +24,13 @@ and planning still optimize beliefs and actions inside `torch.no_grad()`
 by enabling gradients for the updates; `torch.inference_mode()` is not
 supported for those calls.
 
+`BeliefState.set_prior()` requires real tensors: a finite mean and a
+strictly positive, finite standard deviation. These constraints must
+hold when the prior is stored and read back in the configured dtype.
+`BeliefState.update()` raises `FloatingPointError` without applying a
+candidate that would give a non-finite mean or a standard deviation
+that is zero or non-finite.
+
 In the `info` returned by `step()`, `belief_mean`, `belief_std`, and the
 VFE diagnostics (`vfe` and `vfe_*`) come from `perceive()`, even if a
 `plan()` override returns the same keys. `predicted_obs` reports the
@@ -92,9 +99,13 @@ experiment_dir = runner.logger.output_manager.experiment_dir
 print(experiment_dir, result["episodes"][0]["steps"])
 ```
 
-`run()` returns `{"config": ..., "episodes": [...]}` and writes the
-[run artifacts](OUTPUT_STRUCTURE.md). `evaluate()` persists the same
-results with deterministic action selection and only a final checkpoint.
+`run()` returns `{"config": ..., "episodes": [...]}` and retains episode
+trajectories in that list by default. Pass `retain_episodes=False` to
+return `"episodes": []` and release each completed trajectory instead.
+This does not change [run artifacts](OUTPUT_STRUCTURE.md), callbacks,
+metrics, or the agent's final episode history. The CLI uses this option
+for normal runs and replay. `evaluate()` persists results with
+deterministic action selection and only a final checkpoint.
 When reusing the runner, each subsequent `run()` or `evaluate()` writes to
 a fresh directory. Read `runner.logger.output_manager.experiment_dir`
 after each call; the original `OutputManager` may still point to an
@@ -107,7 +118,9 @@ Each action and inferred belief corresponds to the **pre-step** input;
 `preferred_observations` logs the goal used for that action. The returned
 `observations` are **post-step**, with no initial reset observation. This
 differs from the observations in `agent.get_history()`, which are the
-inputs to `agent.step()`.
+inputs to `agent.step()`. Observations and goals are captured when the
+environment returns them, so reusing sensor buffers does not change
+earlier inputs or recorded samples.
 
 The first standalone `run_episode()` after a completed or aborted `run()`
 or `evaluate()` starts with fresh in-memory logger metrics. The episode
@@ -117,13 +130,13 @@ directory and leaves the earlier run's artifacts unchanged.
 
 Step callbacks receive `(step, agent_info, env_info)`; episode callbacks
 receive `(episode, episode_data)` during `run()` and `evaluate()`.
-Each callback gets its own snapshot of the data. Changing that data does
-not affect other callbacks, what is logged or returned, or when the
-episode ends.
+Each callback gets its own snapshot, including independent tensor data.
+Changing that data does not affect other callbacks, what is logged or
+returned, or when the episode ends.
 
 ## Restoring an agent
 
-Use [the run's `.pt` checkpoint](OUTPUT_STRUCTURE.md) to restore an agent
+Use a trusted [`.pt` checkpoint](OUTPUT_STRUCTURE.md) to restore an agent
 on CPU:
 
 ```python
@@ -147,8 +160,9 @@ the agent unchanged; a successful load clears stale step history. Legacy
 state dictionaries without model weights leave the receiving agent's
 weights unchanged, and a legacy config without `num_belief_iterations`
 uses the current constructor default. Checkpoints restore agent state,
-not the simulator state or the RNG position. Use [CLI replay](QUICKSTART.md#run-a-seeded-experiment)
-to rerun a saved CLI experiment from the start.
+not the simulator state or the RNG position. Use
+[CLI replay](QUICKSTART.md#verify-or-replay-a-saved-run) to rerun a saved
+CLI experiment from the start.
 
 Action sampling and checkpoint validation compute the temperature-scaled
 action spread in float32 for float16 and bfloat16 policies. At a very

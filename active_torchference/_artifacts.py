@@ -1,9 +1,11 @@
 """Read and validate shared experiment artifacts without changing the run."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, fields
-from itertools import chain, islice
+from itertools import chain
 import json
 import math
+from os.path import samestat
 from pathlib import Path
 from pickle import UnpicklingError
 from stat import S_ISDIR, S_ISLNK, S_ISREG
@@ -21,6 +23,7 @@ from .policy import TransitionModel
 _CONFIG_FIELDS = frozenset(field.name for field in fields(Config) if field.init)
 _CHECKPOINT_MODELS = {"generative": GenerativeModel, "transition": TransitionModel}
 _JSON_NESTING_ERROR = "JSON nesting is too deep"
+_METRIC_SERIES = ("vfe", "efe", "distance_to_goal")
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,21 @@ def _finite_json_float(text: str) -> float:
     return value
 
 
+class _RecordedFloat(float):
+    """A validation float that retains its JSON token for exact comparison."""
+
+    __slots__ = ("token",)
+    token: str
+
+    def __new__(cls, token: str) -> "_RecordedFloat":
+        value = super().__new__(cls, _finite_json_float(token))
+        value.token = token
+        return value
+
+
+_NUMBER_TYPES = (int, float, _RecordedFloat)
+
+
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     values = {}
     for key, value in pairs:
@@ -53,17 +71,17 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _number(value: Any) -> bool:
     # Compare directly so even an integer larger than a float is handled safely.
-    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+    return type(value) in _NUMBER_TYPES and -float_info.max <= value <= float_info.max
 
 
-def read_object(path: Path) -> dict:
+def read_object(path: Path, *, preserve_decimals: bool = False) -> dict:
     """Read a JSON object with unique keys and no non-finite numbers."""
     try:
         with path.open(encoding="utf-8") as file:
             data = json.load(
                 file,
                 object_pairs_hook=_unique_json_object,
-                parse_float=_finite_json_float,
+                parse_float=_RecordedFloat if preserve_decimals else _finite_json_float,
                 parse_constant=_finite_json_float,
             )
     except RecursionError as error:
@@ -89,7 +107,7 @@ def validate_config(mapping: dict) -> Config:
 
 
 def evidence_path(root: Path, path: Path) -> Path:
-    """Check the lexical path from the evidence root without resolving aliases."""
+    """Check the path from the evidence root without changing its lexical spelling."""
     try:
         parts = path.relative_to(root).parts
     except ValueError as error:
@@ -106,6 +124,20 @@ def evidence_path(root: Path, path: Path) -> Path:
         mode = entry.st_mode
         if S_ISLNK(mode):
             raise ValueError(f"symlink is not allowed: {current}")
+        if current.name == "..":
+            # Only the root can end in '..'. Look for the last named entry that
+            # selected this directory, stopping if the traversal came from outside it.
+            for prefix in current.parents:
+                if samestat(entry, prefix.stat()):
+                    if prefix.name == "..":
+                        continue
+                    if prefix.is_symlink():
+                        raise ValueError(f"symlink is not allowed: {current} (via {prefix})")
+                    break
+                if not any(
+                    samestat(entry, parent.stat()) for parent in prefix.resolve(strict=True).parents
+                ):
+                    break
         if not S_ISDIR(mode):
             if not S_ISREG(mode):
                 raise ValueError(f"not a regular file or directory: {current}")
@@ -119,7 +151,10 @@ def evidence_path(root: Path, path: Path) -> Path:
 
 
 def read_episode(path: Path, config: dict | None) -> Episode:
-    episode = read_object(path)
+    return _parse_episode(read_object(path), config)
+
+
+def _parse_episode(episode: dict, config: dict | None) -> Episode:
     steps = episode.get("steps")
     if type(steps) is not int or steps <= 0:
         raise ValueError("steps must be a positive integer")
@@ -164,13 +199,19 @@ def read_episode(path: Path, config: dict | None) -> Episode:
     )
 
 
-def check_series(values: Any, key: str, count: int) -> None:
-    if not isinstance(values, list) or len(values) != count or not all(map(_number, values)):
-        raise ValueError(f"{key} must contain {count} finite values")
+def check_series(values: Any, key: str, count: int, *, offset: int = 0, final: bool = True) -> None:
+    if (
+        not isinstance(values, list)
+        or len(values) < count
+        or (final and len(values) != count)
+        or not all(_number(values[position]) for position in range(offset, count))
+    ):
+        quantity = str(count) if final else f"at least {count}"
+        raise ValueError(f"{key} must contain {quantity} finite values")
 
 
-def read_metrics(path: Path, episodes: list[Episode]) -> dict:
-    metrics = read_object(path)
+def _read_metric_series(path: Path, *, preserve_decimals: bool = False) -> dict:
+    metrics = read_object(path, preserve_decimals=preserve_decimals)
     timesteps = metrics.get("timesteps")
     if (
         not isinstance(timesteps, list)
@@ -178,36 +219,86 @@ def read_metrics(path: Path, episodes: list[Episode]) -> dict:
         or any(type(step) is not int for step in timesteps)
     ):
         raise ValueError("timesteps must be a nonempty integer series")
-    count = len(timesteps)
-    if episodes:
-        expected_steps = chain.from_iterable(range(episode.steps) for episode in episodes)
-        if count != sum(episode.steps for episode in episodes) or any(
-            actual != expected for actual, expected in zip(timesteps, expected_steps)
-        ):
-            raise ValueError("timesteps disagree with the sequence of episode lengths")
-
-    for key in ("vfe", "efe", "distance_to_goal"):
-        check_series(metrics.get(key), key, count)
-    for key in ("vfe", "efe"):
-        values = iter(metrics[key])
-        for index, episode in enumerate(episodes):
-            # Match the runner's stepwise accumulation, including for signed EFE.
-            total = 0.0
-            for value in islice(values, episode.steps):
-                total += value
-            if not math.isclose(total, getattr(episode, f"total_{key}"), abs_tol=1e-9):
-                raise ValueError(f"{key} total disagrees with episode {index:04d}")
     if not isinstance(metrics.get("custom"), dict):
         raise ValueError("custom must be a JSON object")
-
-    distances = iter(metrics["distance_to_goal"])
-    if episodes:
-        for index, episode in enumerate(episodes):
-            if any(distance < 0 for distance in islice(distances, episode.steps)):
-                raise ValueError(f"episode {index:04d} distance_to_goal cannot be negative")
-    elif any(distance < 0 for distance in distances):
-        raise ValueError("distance_to_goal cannot be negative")
     return metrics
+
+
+def _check_metric_slice(
+    metrics: dict, episode: Episode, index: int, offset: int, *, final: bool
+) -> int:
+    timesteps = metrics["timesteps"]
+    end = offset + episode.steps
+    positions = range(offset, end)
+    if (
+        end > len(timesteps)
+        or (final and end != len(timesteps))
+        or any(timesteps[position] != step for step, position in enumerate(positions))
+    ):
+        raise ValueError("timesteps disagree with the sequence of episode lengths")
+    for key in _METRIC_SERIES:
+        check_series(metrics.get(key), key, end, offset=offset, final=final)
+    for key in ("vfe", "efe"):
+        # Match the runner's stepwise accumulation, including for signed EFE.
+        values = metrics[key]
+        total = 0.0
+        for position in positions:
+            total += values[position]
+        if not math.isclose(total, getattr(episode, f"total_{key}"), abs_tol=1e-9):
+            raise ValueError(f"{key} total disagrees with episode {index:04d}")
+    distances = metrics["distance_to_goal"]
+    if any(distances[position] < 0 for position in positions):
+        raise ValueError(f"episode {index:04d} distance_to_goal cannot be negative")
+    return end
+
+
+def read_metrics(path: Path, episodes: list[Episode]) -> dict:
+    metrics = _read_metric_series(path)
+    offset = 0
+    for index, episode in enumerate(episodes):
+        offset = _check_metric_slice(
+            metrics, episode, index, offset, final=index + 1 == len(episodes)
+        )
+    if not episodes:
+        count = len(metrics["timesteps"])
+        for key in _METRIC_SERIES:
+            check_series(metrics.get(key), key, count)
+        if any(distance < 0 for distance in metrics["distance_to_goal"]):
+            raise ValueError("distance_to_goal cannot be negative")
+    return metrics
+
+
+def _checkpoint_children(value: Any) -> Iterator[Any] | None:
+    if isinstance(value, dict):
+        return iter(value.values()) if value else None
+    if isinstance(value, (list, tuple)):
+        return iter(value) if value else None
+    return None
+
+
+def _reject_checkpoint_cycles(value: Any) -> None:
+    children = _checkpoint_children(value)
+    if children is None:
+        return
+
+    root = id(value)
+    active = {root}
+    stack = [(root, children)]
+    while stack:
+        identity, children = stack[-1]
+        for child in children:
+            nested = _checkpoint_children(child)
+            if nested is not None:
+                child_id = id(child)
+                if child_id in active:
+                    raise ValueError("checkpoint contains a cyclic container")
+                active.add(child_id)
+                stack.append((child_id, nested))
+                break
+        else:
+            # Once a branch is finished, another branch may reuse its container.
+            stack.pop()
+            active.remove(identity)
 
 
 def _read_checkpoint(path: Path) -> dict:
@@ -230,9 +321,13 @@ def _read_checkpoint(path: Path) -> dict:
         raise ValueError(f"unreadable PyTorch checkpoint: {error}") from error
     if not isinstance(state, dict):
         raise ValueError("expected a saved agent state")
-    for section in ("models", "beliefs", "policy", "config"):
+    sections = ("models", "beliefs", "policy", "config")
+    for section in sections:
         if not isinstance(state.get(section), dict):
             raise ValueError(f"checkpoint {section} must be a dictionary")
+    for key, value in state.items():
+        if key not in sections:
+            _reject_checkpoint_cycles(value)
     return state
 
 
@@ -266,6 +361,7 @@ def check_checkpoint(
 ) -> dict[str, Any]:
     """Restore a saved agent on CPU, check its terminal state, and return the loaded state."""
     state = _read_checkpoint(path)
+    _reject_checkpoint_cycles(state["config"].get("extra"))
     restore_config = validate_config(state["config"])
     if config is not None and state["config"] != config:
         raise ValueError("checkpoint configuration disagrees with config.json")
@@ -294,6 +390,10 @@ def check_checkpoint(
                 raise ValueError(
                     f"checkpoint {section}.{name} must be a vector of {width} finite numbers"
                 )
+        # Required vectors contain only numbers; check only unrestricted values.
+        for key, value in state[section].items():
+            if key not in names:
+                _reject_checkpoint_cycles(value)
 
     try:
         # Layers initialize before moving to config.device. Describe them without

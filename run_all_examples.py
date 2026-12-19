@@ -12,7 +12,7 @@ from itertools import chain
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from stat import S_ISREG
 from struct import error as StructError
 import subprocess
@@ -77,6 +77,10 @@ _ANIMATIONS = ("trajectory_animation.gif", "beliefs_animation.gif", "comprehensi
 _IMAGE_TRAILERS = {"PNG": b"\0\0\0\0IEND\xaeB`\x82", "GIF": b";"}
 _CUSTOM_METRICS = {"grid": "unique_positions", "oscillator": "tracking_error"}
 _GRID_SIZE = 5
+_GRID_MAX = _GRID_SIZE - 1
+_MOVEMENT_SCALE = 0.1
+_OSCILLATOR_FREQUENCY = 0.05
+_OSCILLATOR_AMPLITUDE = 2.0
 _FLOAT32_EPS = float(torch.finfo(torch.float32).eps)
 _EXAMPLES = {
     "unified_output_example": _Example(
@@ -196,7 +200,7 @@ def _check_grid_coverage(
     observations = chain.from_iterable(episode.observations for episode in episodes)
     for step, (observation, count, distance) in enumerate(zip(observations, counts, distances)):
         cell = _grid_cell(observation, step)
-        if distance != sum(_GRID_SIZE - 1 - axis for axis in cell):
+        if distance != sum(_GRID_MAX - axis for axis in cell):
             raise ValueError(f"distance_to_goal disagrees with grid cell at recorded step {step}")
         visited.add(cell)
         if count != len(visited):
@@ -206,19 +210,53 @@ def _check_grid_coverage(
             )
 
 
-def _check_oscillator_distances(episode: Episode, distances: list[float], index: int) -> None:
+def _check_grid_motion(episode: Episode, index: int) -> None:
+    previous = None
+    goal = _GRID_MAX / _GRID_SIZE
+    for step, (observation, action, preferred) in enumerate(
+        zip(episode.observations, episode.actions, episode.preferred_observations)
+    ):
+        if len(preferred) != 2 or any(abs(axis - goal) > _FLOAT32_EPS for axis in preferred):
+            raise ValueError(
+                f"episode {index:04d} preferred_observations disagree with grid goal at step {step}"
+            )
+        if len(action) < 2:
+            raise ValueError(f"episode {index:04d} grid actions must have at least two coordinates")
+        # Coverage already checked that these observations are normalized grid cells.
+        cell = tuple(round(axis * _GRID_SIZE) for axis in observation)
+        for axis, (coordinate, applied) in enumerate(zip(cell, action)):
+            movement = 1 if applied > 0.5 else -1 if applied < -0.5 else 0
+            if previous is None:
+                # The reset cell is not recorded. Check reachability from any in-bounds cell.
+                matches = max(0, movement) <= coordinate <= min(_GRID_MAX, _GRID_MAX + movement)
+            else:
+                matches = coordinate == max(0, min(_GRID_MAX, previous[axis] + movement))
+            if not matches:
+                raise ValueError(
+                    f"episode {index:04d} grid observation disagrees with action at step {step}"
+                )
+        previous = cell
+
+
+def _check_oscillator_tracking(episode: Episode, distances: list[float], index: int) -> None:
     x = y = travel = 0.0
+    goal = (0.0, _OSCILLATOR_AMPLITUDE)
+    wrong_target = None
     for step, (action, recorded) in enumerate(zip(episode.actions, distances)):
         if len(action) != 2:
             raise ValueError(f"episode {index:04d} oscillator actions must have two coordinates")
-        dx, dy = (0.1 * value for value in action)
+        dx, dy = (_MOVEMENT_SCALE * value for value in action)
         x += dx
         y += dy
         travel += math.hypot(dx, dy)
-        phase = 0.05 * (step + 1)
-        expected = math.hypot(x - 2 * math.sin(phase), y - 2 * math.cos(phase))
+        phase = _OSCILLATOR_FREQUENCY * (step + 1)
+        next_goal = (
+            _OSCILLATOR_AMPLITUDE * math.sin(phase),
+            _OSCILLATOR_AMPLITUDE * math.cos(phase),
+        )
+        expected = math.hypot(x - next_goal[0], y - next_goal[1])
         # The environment accumulates in float32; account for rounding along the path.
-        tolerance = (step + 4) * _FLOAT32_EPS * (2.0 + travel)
+        tolerance = (step + 4) * _FLOAT32_EPS * (_OSCILLATOR_AMPLITUDE + travel)
         if (
             not math.isfinite(expected)
             or not math.isfinite(tolerance)
@@ -227,6 +265,19 @@ def _check_oscillator_distances(episode: Episode, distances: list[float], index:
             raise ValueError(
                 f"episode {index:04d} distance_to_goal disagrees with oscillator replay at step {step}"
             )
+        if wrong_target is None:
+            preferred = episode.preferred_observations[step]
+            if len(preferred) != 2 or any(
+                not math.isclose(actual, expected, rel_tol=_FLOAT32_EPS)
+                for actual, expected in zip(preferred, goal)
+            ):
+                wrong_target = step
+        goal = next_goal
+    if wrong_target is not None:
+        raise ValueError(
+            f"episode {index:04d} preferred_observations disagree with pre-action oscillator "
+            f"target at step {wrong_target}"
+        )
 
 
 def _check_sweep_distances(
@@ -266,9 +317,12 @@ def _read_demo_metrics(
             episode_distances = distances[start:end]
             if example.output_name == COMPARISON_OUTPUT and config is not None:
                 _check_sweep_distances(episode, episode_distances, index, config)
-            _check_goal_stop(episode_distances, episode, index, grid=example.environment == "grid")
+            grid = example.environment == "grid"
+            _check_goal_stop(episode_distances, episode, index, grid=grid)
+            if grid:
+                _check_grid_motion(episode, index)
         elif example.environment == "oscillator":
-            _check_oscillator_distances(episode, distances[start:end], index)
+            _check_oscillator_tracking(episode, distances[start:end], index)
         start = end
     return metrics
 
@@ -397,10 +451,26 @@ def _sweep_start(episode: Episode, config: Config) -> tuple[list[float], list[fl
     eps = torch.finfo(config.dtype).eps
     position, tolerance = [], []
     for observation, action in zip(episode.observations[0], episode.actions[0]):
-        movement = 0.1 * action
+        movement = _MOVEMENT_SCALE * action
         position.append(observation - movement)
         tolerance.append(eps * (1.0 + abs(observation) + abs(movement)))
     return position, tolerance
+
+
+def _sweep_motion_mismatch(episode: Episode, config: Config) -> int | None:
+    precision = torch.finfo(config.dtype)
+    eps = precision.eps
+    subnormal = precision.tiny * eps
+    for step in range(1, episode.steps):
+        for previous, action, observed in zip(
+            episode.observations[step - 1], episode.actions[step], episode.observations[step]
+        ):
+            movement = _MOVEMENT_SCALE * action
+            # Allow for scaling and adding in the saved dtype, including near cancellation.
+            tolerance = eps * abs(previous) + 2 * eps * abs(movement) + subnormal
+            if not math.isclose(observed, previous + movement, rel_tol=0.0, abs_tol=tolerance):
+                return step
+    return None
 
 
 def _evidence_file(root: Path, path: Path) -> Path:
@@ -531,7 +601,10 @@ class _ArtifactValidator:
             )
         if run_settings is None:
             return None
-        return _RunEvidence(*run_settings, episodes[0] if episodes else None)
+        # A run with invalid metrics cannot establish a matched start.
+        return _RunEvidence(
+            *run_settings, episodes[0] if episodes and metrics is not None else None
+        )
 
     def validate(self, example: _Example) -> None:
         directory = self.work_dir / "output" / example.output_name
@@ -566,24 +639,28 @@ class _ArtifactValidator:
                         )
                 if run.first_episode is None:
                     continue
+                episode_path = f"{path}/data/episode_0000.json"
                 position, tolerance = _sweep_start(run.first_episode, run.config)
                 if not all(map(math.isfinite, position)):
-                    self.errors.append(
-                        f"{path}/data/episode_0000.json: non-finite initial position"
-                    )
+                    self.errors.append(f"{episode_path}: non-finite initial position")
                     continue
-                if reference_start is None:
-                    reference_start = position, tolerance
-                else:
+                if reference_start is not None:
                     first, first_tolerance = reference_start
                     if any(
                         not math.isclose(a, b, rel_tol=0.0, abs_tol=a_tol + b_tol)
                         for a, b, a_tol, b_tol in zip(position, first, tolerance, first_tolerance)
                     ):
                         self.errors.append(
-                            f"{path}/data/episode_0000.json: initial position differs across "
-                            "comparison arms"
+                            f"{episode_path}: initial position differs across comparison arms"
                         )
+                        continue
+                step = _sweep_motion_mismatch(run.first_episode, run.config)
+                if step is not None:
+                    self.errors.append(
+                        f"{episode_path}: sweep observation disagrees with action at step {step}"
+                    )
+                elif reference_start is None:
+                    reference_start = position, tolerance
         else:
             self.experiment(directory, example)
 
@@ -692,10 +769,26 @@ def _reported_artifacts(name: str, result: object, errors: list[str]) -> set[str
     elapsed = result.get("execution_time")
     if type(elapsed) not in (int, float) or not 0 <= elapsed <= sys.float_info.max:
         errors.append(f"{source}.execution_time must be a finite nonnegative number")
-    for field in ("work_dir", "log"):
-        value = result.get(field)
-        if not isinstance(value, str) or not value:
-            errors.append(f"{source}.{field} must be a nonempty string")
+    work_dir, log = result.get("work_dir"), result.get("log")
+    if not isinstance(work_dir, str) or not work_dir:
+        errors.append(f"{source}.work_dir must be a nonempty string")
+    else:
+        # Producer paths are metadata and may come from another operating system.
+        posix = PurePosixPath(work_dir)
+        windows = PureWindowsPath(work_dir)
+        directory = (
+            windows if not posix.is_absolute() and (windows.drive or "\\" in work_dir) else posix
+        )
+        if directory.name != name:
+            errors.append(f"{source}.work_dir must end in {name!r}")
+        elif (
+            isinstance(log, str)
+            and log
+            and type(directory)(log).parts != (*directory.parts, _PROCESS_LOG)
+        ):
+            errors.append(f"{source}.log must equal work_dir/{_PROCESS_LOG}")
+    if not isinstance(log, str) or not log:
+        errors.append(f"{source}.log must be a nonempty string")
     if "relative_work_dir" in result or "relative_log" in result:
         for field, expected in (
             ("relative_work_dir", name),

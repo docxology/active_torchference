@@ -66,6 +66,10 @@ keep new runs separate from tracked artifacts. `--name` is a single
 directory name that must be unused under the chosen root. Omit it to
 generate a fresh name automatically.
 
+The CLI releases completed episode trajectories after saving them, while
+keeping metrics and the agent's final episode history. This also applies
+to `--replay`.
+
 ## Verify or replay a saved run
 
 Move the whole run directory and verify it in its new location. The
@@ -84,9 +88,10 @@ python="$PWD/.venv/bin/python"
 `experiment_dir` and `"verified": true`. Invalid evidence gives a
 diagnostic on stderr, no stdout, and exit `1`; invalid command usage
 exits `2`. Verification checks saved evidence on CPU, even if the run
-used an accelerator. It does not run an experiment or modify the
-artifacts. Only verify trusted PyTorch checkpoints: a pass shows internal
-consistency, not proof of origin or reproducibility.
+used an accelerator. It does not keep a full run of trajectories in memory,
+run an experiment, or modify the artifacts. Only verify trusted PyTorch
+checkpoints: a pass shows internal consistency, not proof of origin or
+reproducibility.
 
 To **rerun** the experiment from the start instead, use `--replay`:
 
@@ -103,6 +108,29 @@ reuses the recorded seed and run options. For reproducibility, use the
 same code, software versions, device, and dtype. See
 [randomness and reproducibility](ARCHITECTURE.md#randomness-and-reproducibility)
 for what `--deterministic` does and does not control.
+
+## Compare two saved runs
+
+Compare the relocated trial with the replay you just created:
+
+```sh
+.venv/bin/active-torchference --compare "$run_root/relocated-trial" "$run_root/replay"
+```
+
+Unlike replay, comparison does not rerun either experiment. It verifies
+both runs, even after finding a difference, and compares their recorded
+values exactly. Use only trusted runs; both sets of checkpoints are read
+on CPU. No artifacts are changed.
+
+For valid evidence, stdout contains one JSON object with the absolute
+`left` and `right` paths, `equal`, and `first_difference`. Equality exits
+`0` with `"first_difference": null`; a difference exits `1` and reports
+the artifact and JSON Pointer. Neither writes to stderr. If either run
+is invalid, exit `1` instead reports the offending path on stderr with
+no stdout. Invalid usage, including adding options other than `--help`,
+exits `2`. See [what comparison checks](OUTPUT_STRUCTURE.md#compare-cli-evidence).
+
+## Start from a saved config
 
 To start a new experiment using only the saved agent settings, use
 `--config` and choose the run options yourself. `python -m active_torchference`

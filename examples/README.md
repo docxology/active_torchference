@@ -69,10 +69,14 @@ invalid usage. This is distinct from `active-torchference --verify`, which
 expects a single CLI-produced run.
 
 Each result in newer reports has `relative_work_dir` and `relative_log` relative
-to the collection root. `work_dir` and `log` remain the original producer paths;
-`artifacts` paths are relative to the demo's working directory. Older reports
-without the relative fields use the canonical `<demo>/` and `<demo>/process.log`
-locations under the supplied root.
+to the collection root. `artifacts` paths are relative to the demo's working
+directory. Older reports without the relative fields also use the canonical
+`<demo>/` and `<demo>/process.log` locations under the supplied root. In either
+format, the recorded producer `work_dir` must end in the demo name and `log`
+must name `process.log` directly inside it. These paths are checked as text,
+using either POSIX or Windows syntax, and are never opened. You can verify
+through an alias in a parent directory, but the collection root and evidence
+inside it cannot be symbolic links.
 
 Each run (including each weight setting in the comparison) must save
 `config/config.json`, `data/episode_*.json`, `logs/metrics.json`, and
@@ -87,11 +91,23 @@ in deterministic demos, the last executed action.
 
 The comparison arms must use their intended weights, seed 42, otherwise
 identical settings, a common starting position, and the goal `[2, 2]`.
-Each arm's distance to that goal must match the post-action observation at
-every step, within the precision of the saved dtype. Oscillator tracking error
-must agree with distances replayed from the actions
-and moving goal, not the noisy observations. Grid coverage counts distinct
-post-action cells across episodes, with distances checked against the grid goal.
+Each arm's distance to that goal must match the post-action observation, and
+each position after the first must match the previous position plus `0.1` times
+the applied action, within the precision of the saved dtype.
+
+The oscillator records the target before each action, at phase `0.05 * t` and
+amplitude `2`. Tracking error is checked after the action, against the target
+at `t + 1` and the position derived from the actions, not the noisy observations.
+Both checks start over at each episode.
+
+Grid preferences must match the fixed goal in cell `(4, 4)` (normalized to
+`[0.8, 0.8]`). Each axis moves one cell only when its action is above `0.5` or
+below `-0.5`, and stops at the grid boundary. After each reset, the first
+recorded cell must be reachable by its action from some in-bounds starting
+cell; subsequent cells must follow from the preceding recorded cell and the
+applied action. Coverage counts distinct post-action cells across episodes, and
+distances must match the Manhattan distance to the goal.
+
 The analysis report's step count, mean VFE, and mean weighted EFE must match the
 logs, and its candidate count must match the configuration. Its four distinct
 embedded PNGs must match the saved plots.
