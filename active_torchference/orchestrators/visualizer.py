@@ -59,6 +59,21 @@ def _series(history: dict[str, list], key: str) -> np.ndarray | None:
     return np.stack([_as_numpy(value) for value in values])
 
 
+def _candidate_series(history: dict[str, list]) -> list[np.ndarray] | None:
+    values = history.get("efe_per_policy")
+    if values is None:
+        return None
+    scores = []
+    for step, value in enumerate(values):
+        row = _as_numpy(value)
+        if row.ndim != 1 or row.size == 0:
+            raise ValueError(f"efe_per_policy at step {step} must be a nonempty candidate vector")
+        if row.dtype.kind not in "iuf" or not np.isfinite(row).all():
+            raise ValueError(f"efe_per_policy at step {step} must contain finite real scores")
+        scores.append(row)
+    return scores or None
+
+
 def _step_count(history: dict[str, list]) -> int:
     fields = (
         "observations",
@@ -331,23 +346,33 @@ class Visualizer:
         self, history: dict[str, list], title: str = "EFE Per Action Sample"
     ) -> Figure | None:
         """Plot candidate scores; the minimum is diagnostic, not the executed action."""
-        scores = _series(history, "efe_per_policy")
+        scores = _candidate_series(history)
         if scores is None:
             return None
         return self._candidate_scores(scores, title)
 
     def _candidate_scores(self, scores, title, image=None):
-        count, candidates = scores.shape
+        count = len(scores)
+        candidates = max(map(len, scores))
         steps = np.arange(count)
-        best = scores.argmin(axis=1)
-        minima = scores[steps, best]
+        if all(len(row) == candidates for row in scores):
+            grid = np.stack(scores)
+            best = grid.argmin(axis=1)
+        else:
+            # NaNs represent missing candidate slots in the heatmap, not recorded scores.
+            grid = np.full((count, candidates), np.nan)
+            best = np.empty(count, dtype=int)
+            for step, row in enumerate(scores):
+                grid[step, : len(row)] = row
+                best[step] = row.argmin()
+        minima = grid[steps, best]
         with self._figure(
             "efe_per_action.png", title, shape=(2, 1), size=(9, 6.2), sharex=True, image=image
         ) as (fig, axes):
             heat_ax, box_ax = axes[:, 0]
             heat_ax.grid(False)
             heatmap = heat_ax.imshow(
-                scores.T,
+                grid.T,
                 aspect="auto",
                 cmap="viridis",
                 interpolation="nearest",
@@ -367,7 +392,7 @@ class Visualizer:
             heat_ax.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=1))
             if candidates == 1:
                 heat_ax.set_yticks([0])
-            heat_ax.set_ylabel("Candidate index")
+            heat_ax.set_ylabel("Candidate index within step")
             _heading(heat_ax, "Horizon-summed EFE (stars: candidate minima)")
             colorbar = fig.colorbar(heatmap, ax=heat_ax)
             colorbar.set_label("Weighted EFE", color=_INK)
@@ -375,7 +400,7 @@ class Visualizer:
 
             stride = max(1, (count + 49) // 50)
             box_ax.boxplot(
-                list(scores[::stride]),
+                scores if stride == 1 else scores[::stride],
                 positions=range(0, count, stride),
                 widths=0.62 * stride,
                 manage_ticks=False,
@@ -412,8 +437,8 @@ class Visualizer:
             image=image,
         ) as (fig, axes):
             panels = (
-                ("Epistemic information proxy", "Unweighted (≥ 0)", _BLUE),
-                ("Pragmatic log-preference", "Unweighted (≤ 0)", _TEAL),
+                ("Epistemic term", "Unweighted", _BLUE),
+                ("Pragmatic log-preference", "Unweighted", _TEAL),
                 ("Recorded weighted expected free energy", "Weighted EFE", _PURPLE),
             )
             for ax, values, (heading, label, color) in zip(axes[:, 0], means.T, panels):
@@ -497,7 +522,7 @@ class Visualizer:
         efe = _series(history, "efe")
         beliefs = _series(history, "beliefs")
         stds = _series(history, "belief_stds") if beliefs is not None else None
-        scores = _series(history, "efe_per_policy")
+        scores = _candidate_series(history)
         components = _component_means(history)
         escaped_title = escape(title)
         parts = [f"""<!doctype html>
@@ -523,9 +548,18 @@ class Visualizer:
             ("Recorded steps", _step_count(history), "Longest interaction series in this history.")
         ]
         if scores is not None:
-            metrics.append(
-                ("Candidates per step", scores.shape[1], "Scored in the final planning batch.")
-            )
+            fewest = min(map(len, scores))
+            most = max(map(len, scores))
+            if fewest == most:
+                metrics.append(("Candidates per step", most, "Scored in the final planning batch."))
+            else:
+                metrics.append(
+                    (
+                        "Candidates per step",
+                        f"{fewest}–{most}",
+                        "Range across final planning batches; count varies by step.",
+                    )
+                )
         if vfe is not None:
             metrics.append(
                 ("Mean VFE", f"{vfe.mean(dtype=np.float64):.4f}", f"Recorded steps: {len(vfe)}.")
@@ -570,17 +604,19 @@ class Visualizer:
             (
                 "Candidate scores",
                 "Heatmap and boxplots of weighted EFE, with candidate minima marked.",
-                "Lower EFE means a lower planning score. The marked candidate minimum is a "
-                "diagnostic, not the executed action.",
+                "Candidate indices are local to each step; blank heatmap cells indicate "
+                "unscored candidate slots. The marked candidate minimum is a diagnostic, "
+                "not the executed action.",
                 scores is not None,
                 lambda image: self._candidate_scores(scores, "EFE Per Action Sample", image),
             ),
             (
                 "Expected free energy components",
-                "Plots of the unweighted information proxy, unweighted log-preference, and weighted EFE.",
-                "The information proxy is nonnegative; log-preference is nonpositive. "
-                "Weighted EFE is the negative weighted sum of these terms. Each plotted value "
-                "averages the recorded values over horizon positions and candidates.",
+                "Plots of the unweighted epistemic and pragmatic terms and weighted EFE.",
+                "The epistemic term can be an information reward or negated state entropy, "
+                "depending on the objective. Weighted EFE is the negative weighted sum of the "
+                "epistemic and pragmatic terms. Each plotted value averages the recorded "
+                "values over horizon positions and candidates.",
                 components is not None,
                 lambda image: self._objective_components(
                     components, "Epistemic vs Pragmatic Value", image

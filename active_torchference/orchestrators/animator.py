@@ -9,8 +9,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from matplotlib.animation import FuncAnimation, PillowWriter
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 
 from active_torchference.orchestrators._plot_data import _as_numpy
+from active_torchference.orchestrators.visualizer import _candidate_series
 from active_torchference.output_manager import _reject_symlink, _validate_basename
 
 
@@ -34,6 +37,25 @@ def _history_array(history, key, *, components=None, frames=None, required=False
     if data.ndim != 2 or data.shape[1] < components:
         raise ValueError(f"{key} must contain vectors with at least {components} components")
     return data
+
+
+def _candidate_points(history, frames):
+    candidates = _candidate_series(history)
+    if candidates is None:
+        return None
+    if len(candidates) != frames:
+        raise ValueError(f"efe_per_policy must contain one entry per observation ({frames})")
+
+    # Store only observed scores. Candidate indices belong to individual steps,
+    # not to policies that can be traced across the episode.
+    ends = np.cumsum([min(row.size, 10) for row in candidates])
+    points = np.empty((ends[-1], 2))
+    start = 0
+    for step, (row, end) in enumerate(zip(candidates, ends)):
+        points[start:end, 0] = step
+        points[start:end, 1] = row[: end - start]
+        start = end
+    return points, ends
 
 
 def _trajectory_data(history, goal):
@@ -69,29 +91,37 @@ def _trajectory_axes(ax, observations, goal):
     if goal is not None:
         low = np.minimum(low, goal)
         high = np.maximum(high, goal)
-        ax.scatter(*goal, c="red", s=200, marker="*", label="Goal", zorder=5)
+        ax.scatter(*goal, c="red", s=200, marker="*", label="Supplied goal", zorder=5)
     lower, upper = _padded_limits(low, high)
     ax.set(
         xlim=(lower[0], upper[0]),
         ylim=(lower[1], upper[1]),
-        xlabel="X Position",
-        ylabel="Y Position",
+        xlabel="Observation dimension 0",
+        ylabel="Observation dimension 1",
     )
     ax.set_aspect("equal", adjustable="box")
-    (line,) = ax.plot([], [], "b-", linewidth=2, alpha=0.6, label="Trajectory")
-    (agent,) = ax.plot([], [], "go", markersize=10, label="Agent")
+    (line,) = ax.plot([], [], "b-", linewidth=2, alpha=0.6, label="Observation history")
+    (current,) = ax.plot([], [], "go", markersize=10, label="Current observation")
     ax.legend()
     ax.grid(True, alpha=0.3)
-    return line, agent
+    return line, current
 
 
-def _update_trajectory(line, agent, observations, frame):
+def _update_trajectory(line, current, observations, frame):
     line.set_data(*observations[: frame + 1].T)
-    agent.set_data(*observations[frame : frame + 1].T)
+    current.set_data(*observations[frame : frame + 1].T)
 
 
 @contextmanager
-def _animation_figure(figsize):
+def _animation_figure(figsize, *, for_export):
+    if not for_export:
+        # Initialize on an unmanaged canvas: an interactive draw starts a timer,
+        # and closing a window does not stop it on every backend (e.g. WebAgg).
+        fig = Figure(figsize=figsize)
+        FigureCanvasAgg(fig)
+        yield fig
+        return
+
     fig = plt.figure(figsize=figsize)
     try:
         yield fig
@@ -172,14 +202,14 @@ class Animator:
             return None
 
         frames = len(observations)
-        with _animation_figure((6, 6)) as fig:
+        with _animation_figure((6, 6), for_export=path is not None) as fig:
             ax = fig.subplots()
-            line, agent = _trajectory_axes(ax, observations, goal)
-            title = ax.set_title("Agent Trajectory Animation", fontweight="bold")
+            line, current = _trajectory_axes(ax, observations, goal)
+            title = ax.set_title("Observation Trajectory", fontweight="bold")
 
             def update(frame):
-                _update_trajectory(line, agent, observations, frame)
-                title.set_text(f"Agent Trajectory Animation (Step {frame + 1}/{frames})")
+                _update_trajectory(line, current, observations, frame)
+                title.set_text(f"Observation Trajectory (Step {frame + 1}/{frames})")
 
             return _animate(fig, update, frames, fps, path)
 
@@ -197,7 +227,7 @@ class Animator:
 
         frames = len(beliefs)
         num_plots = min(beliefs.shape[1], 4)
-        with _animation_figure((7, 2 * num_plots)) as fig:
+        with _animation_figure((7, 2 * num_plots), for_export=path is not None) as fig:
             axes = fig.subplots(num_plots, 1, squeeze=False)[:, 0]
             lines = []
             for i, ax in enumerate(axes):
@@ -224,7 +254,7 @@ class Animator:
         fps: int = 10,
         filename: str = "comprehensive_animation.gif",
     ):
-        """Animate trajectory, free energy, and any recorded beliefs together."""
+        """Animate observations, free energy, and any recorded beliefs together."""
         path = self._export_path(fps, filename)
         observations, goal = _trajectory_data(history, goal)
         if observations is None:
@@ -233,13 +263,13 @@ class Animator:
         frames = len(observations)
         vfe = _history_array(history, "vfe", frames=frames, required=True)
         efe = _history_array(history, "efe", frames=frames, required=True)
-        candidates = _history_array(history, "efe_per_policy", components=1, frames=frames)
+        candidates = _candidate_points(history, frames)
         beliefs = _history_array(history, "beliefs", components=1, frames=frames)
 
-        with _animation_figure((10, 6)) as fig:
+        with _animation_figure((10, 6), for_export=path is not None) as fig:
             (trajectory_ax, vfe_ax), (efe_ax, belief_ax) = fig.subplots(2, 2)
-            trajectory, agent = _trajectory_axes(trajectory_ax, observations, goal)
-            trajectory_ax.set_title("Trajectory", fontweight="bold")
+            trajectory, current = _trajectory_axes(trajectory_ax, observations, goal)
+            trajectory_ax.set_title("Observation Trajectory", fontweight="bold")
 
             (vfe_line,) = vfe_ax.plot([], [], "b-", linewidth=2, marker=".")
             _series_limits(vfe_ax, frames, vfe)
@@ -247,12 +277,9 @@ class Animator:
             series = [(vfe_line, vfe)]
 
             if candidates is not None:
-                displayed = candidates[:, :10]
-                colors = plt.cm.viridis(np.linspace(0, 1, displayed.shape[1]))
-                for values, color in zip(displayed.T, colors):
-                    (line,) = efe_ax.plot([], [], linewidth=1.5, alpha=0.6, color=color)
-                    series.append((line, values))
-                _series_limits(efe_ax, frames, displayed, efe)
+                points, ends = candidates
+                dots = efe_ax.scatter([], [], s=16, alpha=0.6, label="Candidate scores")
+                _series_limits(efe_ax, frames, points[:, 1], efe)
                 efe_ax.set_title("Candidate Expected Free Energy", fontweight="bold")
             else:
                 _series_limits(efe_ax, frames, efe)
@@ -272,14 +299,16 @@ class Animator:
                 belief_ax.legend()
             for ax in (vfe_ax, efe_ax, belief_ax):
                 ax.set_xlabel("Timestep")
-            title = fig.suptitle("Active Inference Agent", fontweight="bold")
+            title = fig.suptitle("Active Inference Episode", fontweight="bold")
             fig.tight_layout()
 
             def update(frame):
-                _update_trajectory(trajectory, agent, observations, frame)
+                _update_trajectory(trajectory, current, observations, frame)
+                if candidates is not None:
+                    dots.set_offsets(points[: ends[frame]])
                 steps = range(frame + 1)
                 for line, values in series:
                     line.set_data(steps, values[: frame + 1])
-                title.set_text(f"Active Inference Agent (Step {frame + 1}/{frames})")
+                title.set_text(f"Active Inference Episode (Step {frame + 1}/{frames})")
 
             return _animate(fig, update, frames, fps, path)

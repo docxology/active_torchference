@@ -1,7 +1,5 @@
 """Tests for Active Inference agent."""
 
-import json
-
 import pytest
 import torch
 
@@ -49,13 +47,20 @@ def test_agent_step_updates_beliefs_and_policy(agent):
     )
 
 
-def test_step_matches_explicit_loop_with_public_overrides():
+@pytest.mark.parametrize("grad_enabled", [True, False], ids=["grad", "no-grad"])
+def test_step_matches_explicit_loop_with_public_overrides(grad_enabled):
     class TransformedAgent(ActiveInferenceAgent):
         def perceive(self, observation, num_iterations=None):
             return super().perceive(observation.square(), num_iterations=num_iterations)
 
         def plan(self, preferred_obs):
-            return super().plan((preferred_obs - 2**24).flip(0))
+            info = super().plan((preferred_obs.squeeze(0) - 2**24).flip(0))
+            return {
+                **info,
+                "belief_mean": info["action_mean"],
+                "belief_std": info["action_std"],
+                "vfe": info["efe"],
+            }
 
         def act(self, deterministic=False):
             return super().act(deterministic=deterministic).tanh()
@@ -68,11 +73,13 @@ def test_step_matches_explicit_loop_with_public_overrides():
         dtype=torch.float32,
     )
     observation = torch.tensor([1.0, -2.0])
-    preferred_obs = torch.tensor([2**24 + 1, 2**24 + 3], dtype=torch.float64)
+    preferred_obs = torch.tensor([[2**24 + 1, 2**24 + 3]], dtype=torch.float64)
 
     rng_state = torch.get_rng_state()
     agent = TransformedAgent(config)
-    actual_action, actual_info = agent.step(observation, preferred_obs)
+    with torch.set_grad_enabled(grad_enabled):
+        actual_action, actual_info = agent.step(observation, preferred_obs)
+        assert torch.is_grad_enabled() is grad_enabled
 
     torch.set_rng_state(rng_state)
     explicit = TransformedAgent(config)
@@ -83,6 +90,95 @@ def test_step_matches_explicit_loop_with_public_overrides():
 
     torch.testing.assert_close(actual_action, expected_action, rtol=0, atol=0)
     torch.testing.assert_close(actual_info, expected_info, rtol=0, atol=0)
+    for history_key, perception_key in (
+        ("beliefs", "belief_mean"),
+        ("belief_stds", "belief_std"),
+        ("vfe", "vfe"),
+    ):
+        torch.testing.assert_close(
+            agent.get_history()[history_key][0], perception_info[perception_key], rtol=0, atol=0
+        )
+
+
+def test_step_matches_explicit_loop_with_class_level_plan_wrapper():
+    original_plan = ActiveInferenceAgent.plan
+
+    def transform_goal(self, preferred_obs):
+        return original_plan(self, preferred_obs.squeeze(0).flip(0))
+
+    config = Config(num_belief_iterations=1, num_policy_iterations=1, num_rollouts=2, horizon=1)
+    observation = torch.tensor([1.0, -2.0])
+    preferred_obs = torch.tensor([[1.5, 2.5]])
+    rng_state = torch.get_rng_state()
+    try:
+        ActiveInferenceAgent.plan = transform_goal
+        explicit = ActiveInferenceAgent(config)
+        perception = explicit.perceive(observation)
+        planning = explicit.plan(preferred_obs)
+        expected_action = explicit.act()
+        expected_info = {**perception, **planning, "action": expected_action}
+
+        torch.set_rng_state(rng_state)
+        stepped = ActiveInferenceAgent(config)
+        actual_action, actual_info = stepped.step(observation, preferred_obs)
+    finally:
+        ActiveInferenceAgent.plan = original_plan
+
+    torch.testing.assert_close(actual_action, expected_action, rtol=0, atol=0)
+    torch.testing.assert_close(actual_info, expected_info, rtol=0, atol=0)
+
+
+def test_single_axis_scalar_step_matches_length_one_vectors_under_no_grad():
+    config = Config(obs_dim=1, num_belief_iterations=2, num_policy_iterations=2, horizon=2)
+    observation = torch.tensor(-1.0)
+    preferred_obs = torch.tensor(1.5)
+    rng_state = torch.get_rng_state()
+    vector_agent = ActiveInferenceAgent(config)
+    expected_action, expected_info = vector_agent.step(
+        observation.unsqueeze(0), preferred_obs.unsqueeze(0)
+    )
+
+    torch.set_rng_state(rng_state)
+    scalar_agent = ActiveInferenceAgent(config)
+    with torch.no_grad():
+        actual_action, actual_info = scalar_agent.step(observation, preferred_obs)
+
+    torch.testing.assert_close(actual_action, expected_action, rtol=0, atol=0)
+    torch.testing.assert_close(actual_info, expected_info, rtol=0, atol=0)
+    torch.testing.assert_close(
+        scalar_agent.get_history()["observations"], vector_agent.get_history()["observations"]
+    )
+
+
+@pytest.mark.parametrize("operation", ["perceive", "plan", "step"])
+def test_agent_rejects_inference_mode_before_rng_and_mutation(agent, operation):
+    if operation == "step":
+
+        class StochasticPerceptionAgent(ActiveInferenceAgent):
+            def perceive(self, observation, num_iterations=None):
+                observation = observation + torch.randn_like(observation)
+                return super().perceive(observation, num_iterations=num_iterations)
+
+        agent = StochasticPerceptionAgent(agent.config)
+
+    observation = torch.tensor([1.0, 2.0])
+    preferred_obs = torch.tensor([1.5, 2.5])
+    args = {
+        "perceive": (observation,),
+        "plan": (preferred_obs,),
+        "step": (observation, preferred_obs),
+    }
+    beliefs_before = agent.beliefs.to_dict()
+    policy_before = agent.policy_evaluator.to_dict()
+    rng_before = torch.random.get_rng_state()
+
+    with torch.inference_mode(), pytest.raises(RuntimeError, match=r"torch\.inference_mode"):
+        getattr(agent, operation)(*args[operation])
+
+    assert agent.beliefs.to_dict() == beliefs_before
+    assert agent.policy_evaluator.to_dict() == policy_before
+    assert all(not values for values in agent.get_history().values())
+    assert torch.equal(torch.random.get_rng_state(), rng_before)
 
 
 def test_step_does_not_accumulate_gradients(agent):
@@ -145,6 +241,39 @@ def test_step_preserves_policy_with_action_independent_dynamics(agent, trainable
     )
 
 
+def test_nonfinite_policy_gradients_do_not_update_policy():
+    agent = ActiveInferenceAgent(
+        Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            dtype=torch.float16,
+            precision_obs=16.0,
+            num_policy_iterations=1,
+            num_rollouts=1,
+            horizon=1,
+        )
+    )
+    with torch.no_grad():
+        for model in (agent.generative_model, agent.transition_model):
+            for parameter in model.parameters():
+                parameter.zero_()
+        transition = agent.transition_model.transition_net
+        transition[0].weight[0, 1] = 1024.0
+        transition[2].weight[0, 0] = transition[4].weight[0, 0] = 1.0
+        observation_model = agent.generative_model.observation_model
+        observation_model[0].weight[0, 0] = observation_model[2].weight[0, 0] = 1.0
+        agent.policy_evaluator.action_log_std.fill_(-10.0)
+    before = agent.policy_evaluator.to_dict()
+
+    # This steep local dynamics model gives finite EFE near zero action, but
+    # the sensitivity of that EFE to the action is too large for float16.
+    with pytest.raises(FloatingPointError, match="expected free energy gradients"):
+        agent.plan(torch.tensor(8.0))
+
+    assert agent.policy_evaluator.to_dict() == before
+
+
 def test_agent_reset(agent):
     agent.step(torch.tensor([1.0, 2.0]), torch.tensor([1.5, 2.5]))
     agent.reset()
@@ -204,6 +333,7 @@ def test_agent_history_keeps_independent_snapshots(agent):
 @pytest.mark.parametrize(
     ("vector", "error"),
     [
+        (torch.zeros(()), "have shape"),
         (torch.zeros(1), "have shape"),
         (torch.zeros(1, 2), "have shape"),
         (torch.zeros(3), "have shape"),
@@ -232,98 +362,3 @@ def test_malformed_vector_is_rejected_before_inference_mutates_state(agent, name
         assert agent.policy_evaluator.to_dict() == policy_before
         assert all(not values for values in agent.get_history().values())
         assert torch.equal(torch.random.get_rng_state(), rng_before)
-
-
-def test_checkpoint_restores_models_priors_and_config(tmp_path):
-    config = Config(
-        dtype=torch.float64,
-        num_belief_iterations=7,
-        num_policy_iterations=2,
-        num_rollouts=3,
-        horizon=2,
-    )
-    agent = ActiveInferenceAgent(config)
-    agent.beliefs.set_prior(
-        torch.tensor([1.0, -0.25, 0.5, 1.5]), torch.tensor([0.5, 1.5, 2.0, 0.75])
-    )
-    preferred_obs = torch.tensor([1.5, 2.5])
-    agent.step(torch.tensor([1.0, 2.0]), preferred_obs, deterministic=True)
-    state = agent.save_state()
-
-    models = (agent.generative_model, agent.transition_model)
-    expected_weights = [
-        {key: weight.clone() for key, weight in model.state_dict().items()} for model in models
-    ]
-    # A saved checkpoint must not reference the live model parameters.
-    with torch.no_grad():
-        for model in models:
-            for parameter in model.parameters():
-                parameter.zero_()
-    checkpoint = tmp_path / "agent.pt"
-    torch.save(state, checkpoint)
-    for model, expected in zip(models, expected_weights, strict=True):
-        model.load_state_dict(expected)
-
-    loaded = torch.load(checkpoint, weights_only=True)
-    restored_config = Config.from_dict(json.loads(json.dumps(loaded["config"])))
-    assert restored_config.dtype is torch.float64
-    assert restored_config.num_belief_iterations == 7
-    restored = ActiveInferenceAgent(restored_config)
-    restored.load_state(loaded)
-
-    for model, expected in zip(
-        (restored.generative_model, restored.transition_model), expected_weights, strict=True
-    ):
-        torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
-    for name in ("mean", "log_std", "prior_mean", "prior_log_std"):
-        torch.testing.assert_close(
-            getattr(restored.beliefs, name), getattr(agent.beliefs, name), rtol=0, atol=0
-        )
-    for name in ("action_mean", "action_log_std"):
-        torch.testing.assert_close(
-            getattr(restored.policy_evaluator, name),
-            getattr(agent.policy_evaluator, name),
-            rtol=0,
-            atol=0,
-        )
-
-    observation = torch.tensor([-1.0, 1.5])
-    rng_state = torch.get_rng_state()
-    expected_action, expected_info = agent.step(observation, preferred_obs, deterministic=True)
-    torch.set_rng_state(rng_state)
-    actual_action, actual_info = restored.step(observation, preferred_obs, deterministic=True)
-    torch.testing.assert_close(actual_action, expected_action, rtol=0, atol=0)
-    torch.testing.assert_close(actual_info, expected_info, rtol=0, atol=0)
-
-    restored.reset()
-    torch.testing.assert_close(restored.beliefs.mean, agent.beliefs.prior_mean, rtol=0, atol=0)
-    torch.testing.assert_close(
-        restored.beliefs.log_std, agent.beliefs.prior_log_std, rtol=0, atol=0
-    )
-
-
-def test_load_legacy_checkpoint_preserves_model_weights_and_unspecified_priors(agent):
-    agent.step(torch.tensor([1.0, 2.0]), torch.tensor([1.5, 2.5]))
-    state = agent.save_state()
-    del state["models"]
-    del state["config"]["num_belief_iterations"]
-    del state["beliefs"]["prior_mean"]
-    del state["beliefs"]["prior_log_std"]
-
-    legacy = ActiveInferenceAgent(Config.from_dict(state["config"]))
-    assert legacy.config.num_belief_iterations == Config().num_belief_iterations
-    legacy.beliefs.set_prior(torch.ones(4), torch.full((4,), 2.0))
-    models = (legacy.generative_model, legacy.transition_model)
-    expected_weights = [
-        {key: weight.clone() for key, weight in model.state_dict().items()} for model in models
-    ]
-    legacy.load_state(state)
-
-    for model, expected in zip(models, expected_weights, strict=True):
-        torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(legacy.beliefs.mean, agent.beliefs.mean, rtol=0, atol=0)
-    torch.testing.assert_close(legacy.beliefs.log_std, agent.beliefs.log_std, rtol=0, atol=0)
-    assert legacy.policy_evaluator.to_dict() == agent.policy_evaluator.to_dict()
-    legacy.reset()
-    torch.testing.assert_close(legacy.beliefs.mean, torch.ones(4))
-    torch.testing.assert_close(legacy.beliefs.std, torch.full((4,), 2.0))

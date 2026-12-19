@@ -76,6 +76,69 @@ def test_prior_precision_weights_the_existing_kl_once():
     torch.testing.assert_close(components["vfe"], total)
 
 
+@pytest.mark.parametrize(
+    ("observation_value", "observation_dtype", "belief_value", "belief_dtype"),
+    [
+        (0.0, torch.float32, 200.0, torch.float16),
+        (400.0, torch.float16, 0.0, torch.float32),
+    ],
+)
+def test_vfe_keeps_mixed_precision_contributions_above_float16_range(
+    observation_value, observation_dtype, belief_value, belief_dtype
+):
+    observation = torch.tensor([observation_value], dtype=observation_dtype, requires_grad=True)
+    belief_mean = torch.tensor([belief_value], dtype=belief_dtype, requires_grad=True)
+    std = torch.ones_like(belief_mean)
+
+    total, components = VariationalFreeEnergy(precision_prior=4.0).compute(
+        observation,
+        belief_mean,
+        std,
+        torch.zeros_like(observation),
+        torch.zeros_like(belief_mean),
+        std,
+    )
+    grad_observation, grad_belief = torch.autograd.grad(total, (observation, belief_mean))
+
+    torch.testing.assert_close(total, torch.tensor(80000.0, dtype=torch.float32))
+    torch.testing.assert_close(
+        components["likelihood"], total.new_tensor(0.5 * observation_value**2)
+    )
+    torch.testing.assert_close(components["complexity"], total.new_tensor(2 * belief_value**2))
+    torch.testing.assert_close(components["vfe"], total)
+    torch.testing.assert_close(grad_observation, torch.full_like(observation, observation_value))
+    torch.testing.assert_close(grad_belief, torch.full_like(belief_mean, 4 * belief_value))
+
+
+@pytest.mark.parametrize(
+    ("std_shape", "log_spread", "prior_weight", "result_dtype"),
+    [
+        ((1,), -20.0, 3.0, torch.float32),
+        ((), 2.0**-10, 2.0**16, torch.float16),
+    ],
+)
+def test_vfe_preserves_mixed_precision_log_std_gradients(
+    std_shape, log_spread, prior_weight, result_dtype
+):
+    mean = torch.zeros(1, dtype=torch.float16)
+    log_std = torch.full(std_shape, log_spread, dtype=torch.float16, requires_grad=True)
+    std = log_std.float().exp()
+    prior_std = torch.ones_like(std)
+
+    total, components = VariationalFreeEnergy(precision_prior=prior_weight).compute(
+        mean, mean, std, mean, mean, prior_std
+    )
+    (gradient,) = torch.autograd.grad(total, log_std)
+
+    expected = prior_weight * (0.5 * math.expm1(2 * log_spread) - log_spread)
+    torch.testing.assert_close(total, torch.tensor(expected, dtype=result_dtype))
+    torch.testing.assert_close(components["complexity"], total)
+    torch.testing.assert_close(components["likelihood"], total.new_zeros(()))
+    torch.testing.assert_close(
+        gradient, torch.full_like(log_std, prior_weight * math.expm1(2 * log_spread))
+    )
+
+
 def test_prior_precision_pulls_posterior_toward_the_prior():
     prior_mean = torch.tensor([1.0])
     prior_std = torch.tensor([0.5])
@@ -135,6 +198,25 @@ def test_efe_compute_with_explicit_state_entropy_cost():
     torch.testing.assert_close(higher_entropy, torch.tensor(5.0))
 
 
+def test_efe_explicit_entropy_ignores_spread_and_preserves_diagnostic_dtypes():
+    efe = ExpectedFreeEnergy(epistemic_weight=2.0, pragmatic_weight=3.0, precision_obs=4.0)
+    predicted = torch.ones((2, 1), dtype=torch.float16)
+    std = torch.full_like(predicted, math.nan, requires_grad=True)
+    preferred = predicted.new_zeros(1)
+    entropy = torch.tensor([0.25, 0.5], dtype=torch.float64, requires_grad=True)
+
+    total, components = efe.compute(predicted, std, preferred, state_entropy=entropy)
+    total.sum().backward()
+
+    torch.testing.assert_close(total, entropy.new_tensor([6.5, 7.0]))
+    torch.testing.assert_close(components["epistemic"], -entropy.detach())
+    torch.testing.assert_close(components["pragmatic"], predicted.new_full((2,), -2.0))
+    torch.testing.assert_close(components["efe"], total)
+    torch.testing.assert_close(entropy.grad, entropy.new_full((2,), 2.0))
+    assert std.grad is None
+    assert not any(component.requires_grad for component in components.values())
+
+
 def test_efe_observation_uncertainty_lowers_cost_at_fixed_mean():
     efe = ExpectedFreeEnergy(epistemic_weight=2.0, pragmatic_weight=3.0, precision_obs=2.0)
     predicted_obs = torch.tensor([[1.0, 2.0], [1.0, 2.0]])
@@ -160,14 +242,48 @@ def test_efe_float16_large_spreads_preserve_information(epistemic_weight):
 
     total, components = efe.compute(predicted, std.unsqueeze(-1), preferred)
 
-    information = std.new_tensor([0.5 * math.log1p(sigma**2) for sigma in spreads])
-    torch.testing.assert_close(components["epistemic"], information)
-    torch.testing.assert_close(total, 0.5 - epistemic_weight * information)
+    information = [0.5 * math.log1p(sigma**2) for sigma in spreads]
+    torch.testing.assert_close(components["epistemic"], std.new_tensor(information))
+    torch.testing.assert_close(
+        total, std.new_tensor([0.5 - epistemic_weight * value for value in information])
+    )
     (grad_std,) = torch.autograd.grad(total.sum(), std)
     expected_gradient = std.new_tensor(
         [-epistemic_weight * sigma / (1.0 + sigma**2) for sigma in spreads]
     )
     torch.testing.assert_close(grad_std, expected_gradient)
+
+
+@pytest.mark.parametrize(
+    ("prediction_shape", "preference_dtype", "result_dtype"),
+    [
+        ((2, 1), torch.float16, torch.float16),
+        ((1,), torch.float64, torch.float16),
+        ((2, 1), torch.float64, torch.float64),
+    ],
+)
+def test_efe_weights_tiny_float16_information_before_narrowing(
+    prediction_shape, preference_dtype, result_dtype
+):
+    efe = ExpectedFreeEnergy(epistemic_weight=16.0)
+    spread = 2.0**-13
+    std = torch.tensor([[0.0], [spread]], dtype=torch.float16, requires_grad=True)
+    predicted = std.new_zeros(prediction_shape)
+    preferred = torch.zeros(1, dtype=preference_dtype)
+
+    total, components = efe.compute(predicted, std, preferred)
+    (gradient,) = torch.autograd.grad(total.sum(), std)
+
+    torch.testing.assert_close(
+        total, torch.tensor([0.0, -(2.0**-23)], dtype=result_dtype), rtol=1e-7, atol=0.0
+    )
+    assert total.argmin().item() == 1
+    torch.testing.assert_close(components["efe"], total)
+    torch.testing.assert_close(components["epistemic"], std.new_zeros(2), rtol=0.0, atol=0.0)
+    torch.testing.assert_close(components["pragmatic"], preferred.new_zeros(prediction_shape[:-1]))
+    torch.testing.assert_close(
+        gradient, std.new_tensor([[0.0], [-16.0 * spread / (1 + spread**2)]])
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

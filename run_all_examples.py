@@ -5,6 +5,7 @@ import argparse
 from base64 import b64decode
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
+from hashlib import sha256
 from html.parser import HTMLParser
 from itertools import chain, islice
 import json
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 
+import numpy as np
 from PIL import Image, ImageSequence
 import torch
 
@@ -25,6 +27,7 @@ from active_torchference import ActiveInferenceAgent, Config
 from examples.epistemic_pragmatic_balance import (
     COMPARISON_OUTPUT,
     COMPARISON_PLOT,
+    SEED as SWEEP_SEED,
     SWEEP_SETTINGS,
     balance_run_name,
 )
@@ -37,14 +40,26 @@ class _Example:
     episodes: int = 1
     plots: tuple[str, ...] = ()
     animations: tuple[str, ...] = ()
-    custom_metric: str | None = None
+    max_steps: int | None = None
+    environment: str | None = None
+    deterministic: bool = False
 
 
 @dataclass(frozen=True)
 class _Episode:
     steps: int
+    done: bool
     total_vfe: float
     total_efe: float
+    observations: list[list[float]]
+    actions: list[list[float]]
+    final_belief: list[float]
+
+
+@dataclass(frozen=True)
+class _RunEvidence:
+    config: dict | None
+    episodes: list[_Episode]
 
 
 _ROOT = Path(__file__).resolve().parent
@@ -59,35 +74,64 @@ _ANALYSIS_PLOTS = (
 _REPORT_PLOTS = ("free_energy.png",) + _ANALYSIS_PLOTS
 _ANIMATIONS = ("trajectory_animation.gif", "beliefs_animation.gif", "comprehensive_animation.gif")
 _IMAGE_TRAILERS = {"PNG": b"\0\0\0\0IEND\xaeB`\x82", "GIF": b";"}
+_CUSTOM_METRICS = {"grid": "unique_positions", "oscillator": "tracking_error"}
+_GRID_SIZE = 5
+_FLOAT32_EPS = float(torch.finfo(torch.float32).eps)
 _EXAMPLES = {
     "unified_output_example": _Example(
-        "unified_demo", 120, 3, _NAVIGATION_PLOTS + ("actions.png",), _ANIMATIONS
+        "unified_demo",
+        120,
+        3,
+        _NAVIGATION_PLOTS + ("actions.png",),
+        _ANIMATIONS,
+        max_steps=50,
+        environment="navigation",
     ),
     "simple_navigation": _Example(
-        "simple_navigation", 180, 5, _NAVIGATION_PLOTS + ("actions.png",), _ANIMATIONS
+        "simple_navigation",
+        180,
+        5,
+        _NAVIGATION_PLOTS + ("actions.png",),
+        _ANIMATIONS,
+        max_steps=32,
+        environment="navigation",
     ),
     "gridworld_exploration": _Example(
-        "gridworld_exploration", 120, 3, _NAVIGATION_PLOTS, custom_metric="unique_positions"
+        "gridworld_exploration",
+        120,
+        3,
+        _NAVIGATION_PLOTS,
+        max_steps=40,
+        environment="grid",
     ),
     "custom_environment": _Example(
         "oscillator_tracking",
         240,
         3,
         _NAVIGATION_PLOTS + ("tracking_error.png",),
-        custom_metric="tracking_error",
+        max_steps=128,
+        environment="oscillator",
     ),
-    "epistemic_pragmatic_balance": _Example(COMPARISON_OUTPUT, 300),
+    "epistemic_pragmatic_balance": _Example(
+        COMPARISON_OUTPUT, 300, max_steps=24, environment="navigation", deterministic=True
+    ),
     "complete_analysis_demo": _Example(
         "complete_analysis",
         120,
         plots=_BELIEF_PLOTS + _ANALYSIS_PLOTS + ("analysis_report.html",),
         animations=("beliefs_animation.gif",),
+        max_steps=16,
+        environment="navigation",
+        deterministic=True,
     ),
     "comprehensive_fixes_demo": _Example(
         "comprehensive_fixes",
         120,
         plots=_NAVIGATION_PLOTS + ("actions.png",) + _ANALYSIS_PLOTS,
         animations=_ANIMATIONS,
+        max_steps=12,
+        environment="navigation",
+        deterministic=True,
     ),
 }
 
@@ -130,13 +174,25 @@ def _read_config(path: Path) -> dict:
     return config
 
 
-def _read_episode(path: Path, config: dict | None) -> _Episode:
+def _read_episode(path: Path, config: dict | None, example: _Example) -> _Episode:
     episode = _read_object(path)
     steps = episode.get("steps")
     if not _positive_int(steps):
         raise ValueError("steps must be a positive integer")
-    if type(episode.get("done")) is not bool:
+    done = episode.get("done")
+    if type(done) is not bool:
         raise ValueError("done must be a boolean")
+    cap = example.max_steps
+    if cap is not None:
+        if steps > cap:
+            raise ValueError(f"steps exceeds the per-episode cap of {cap}")
+        if steps < cap:
+            if example.environment == "oscillator":
+                raise ValueError(f"expected {cap} steps; early termination is not possible")
+            if not done:
+                raise ValueError(f"expected {cap} steps unless done")
+    if example.environment == "oscillator" and done:
+        raise ValueError("oscillator cannot report done within the step cap")
     for key, dimension in (
         ("observations", "obs_dim"),
         ("preferred_observations", "obs_dim"),
@@ -159,14 +215,96 @@ def _read_episode(path: Path, config: dict | None) -> _Episode:
             raise ValueError(
                 f"{key} must contain {steps} finite vectors of the configured dimension"
             )
+    if example.output_name == COMPARISON_OUTPUT:
+        if any(preferred != [2.0, 2.0] for preferred in episode["preferred_observations"]):
+            raise ValueError("sweep preferred_observations must all equal [2.0, 2.0]")
+        if any(len(action) != 2 for action in episode["actions"]):
+            raise ValueError("sweep actions must have two coordinates")
     for metric in ("vfe", "efe"):
         total, average = episode.get(f"total_{metric}"), episode.get(f"avg_{metric}")
         if not _number(total) or not _number(average) or not math.isclose(total / steps, average):
             raise ValueError(f"total_{metric} and avg_{metric} must be finite and agree with steps")
-    return _Episode(steps, episode["total_vfe"], episode["total_efe"])
+    return _Episode(
+        steps,
+        done,
+        episode["total_vfe"],
+        episode["total_efe"],
+        episode["observations"],
+        episode["actions"],
+        episode["beliefs"][-1],
+    )
 
 
-def _read_metrics(path: Path, episodes: list[_Episode], custom_metric: str | None) -> None:
+def _check_goal_stop(distances: list[float], episode: _Episode, index: int, *, grid: bool) -> None:
+    for step, distance in enumerate(distances):
+        if distance < 0:
+            raise ValueError(f"episode {index:04d} distance_to_goal cannot be negative")
+        reached = distance == 0 if grid else distance < 0.1
+        if step < episode.steps - 1:
+            if reached:
+                raise ValueError(
+                    f"episode {index:04d} continued after reaching its goal at step {step}"
+                )
+        elif episode.done != reached:
+            raise ValueError(f"episode {index:04d} done disagrees with its last distance_to_goal")
+
+
+def _grid_cell(observation: list[float], step: int) -> tuple[int, int]:
+    if len(observation) == 2 and all(
+        -_FLOAT32_EPS <= coordinate <= 1.0 for coordinate in observation
+    ):
+        x, y = (round(coordinate * _GRID_SIZE) for coordinate in observation)
+        if all(
+            0 <= axis < _GRID_SIZE
+            and math.isclose(coordinate, axis / _GRID_SIZE, rel_tol=0.0, abs_tol=_FLOAT32_EPS)
+            for axis, coordinate in zip((x, y), observation)
+        ):
+            return x, y
+    raise ValueError(f"observation at recorded step {step} is not a normalized 5x5 grid cell")
+
+
+def _check_grid_coverage(
+    episodes: list[_Episode], counts: list[float], distances: list[float]
+) -> None:
+    visited = set()
+    observations = chain.from_iterable(episode.observations for episode in episodes)
+    for step, (observation, count, distance) in enumerate(zip(observations, counts, distances)):
+        cell = _grid_cell(observation, step)
+        if distance != sum(_GRID_SIZE - 1 - axis for axis in cell):
+            raise ValueError(f"distance_to_goal disagrees with grid cell at recorded step {step}")
+        visited.add(cell)
+        if count != len(visited):
+            raise ValueError(
+                f"custom.unique_positions disagrees with cumulative grid coverage "
+                f"at recorded step {step}"
+            )
+
+
+def _check_oscillator_distances(episode: _Episode, distances: list[float], index: int) -> None:
+    x = y = travel = 0.0
+    for step, (action, recorded) in enumerate(zip(episode.actions, distances)):
+        if len(action) != 2:
+            raise ValueError(f"episode {index:04d} oscillator actions must have two coordinates")
+        dx, dy = (0.1 * value for value in action)
+        x += dx
+        y += dy
+        travel += math.hypot(dx, dy)
+        phase = 0.05 * (step + 1)
+        expected = math.hypot(x - 2 * math.sin(phase), y - 2 * math.cos(phase))
+        # The environment accumulates in float32; account for rounding along the path.
+        tolerance = (step + 4) * _FLOAT32_EPS * (2.0 + travel)
+        if (
+            recorded < 0
+            or not math.isfinite(expected)
+            or not math.isfinite(tolerance)
+            or not math.isclose(recorded, expected, rel_tol=0.0, abs_tol=tolerance)
+        ):
+            raise ValueError(
+                f"episode {index:04d} distance_to_goal disagrees with oscillator replay at step {step}"
+            )
+
+
+def _read_metrics(path: Path, episodes: list[_Episode], example: _Example) -> dict:
     metrics = _read_object(path)
     timesteps = metrics.get("timesteps")
     if (
@@ -201,11 +339,32 @@ def _read_metrics(path: Path, episodes: list[_Episode], custom_metric: str | Non
     custom = metrics.get("custom")
     if not isinstance(custom, dict):
         raise ValueError("custom must be a JSON object")
+    custom_metric = _CUSTOM_METRICS.get(example.environment)
     if custom_metric is not None:
         check_series(custom.get(custom_metric), f"custom.{custom_metric}")
 
+    distances = metrics["distance_to_goal"]
+    if example.environment == "grid":
+        _check_grid_coverage(episodes, custom["unique_positions"], distances)
+    elif example.environment == "oscillator" and custom["tracking_error"] != distances:
+        raise ValueError("custom.tracking_error disagrees with distance_to_goal")
 
-def _check_checkpoint(path: Path, config: dict | None) -> None:
+    start = 0
+    for index, episode in enumerate(episodes):
+        end = start + episode.steps
+        if example.environment in ("navigation", "grid"):
+            _check_goal_stop(
+                distances[start:end], episode, index, grid=example.environment == "grid"
+            )
+        elif example.environment == "oscillator":
+            _check_oscillator_distances(episode, distances[start:end], index)
+        start = end
+    return metrics
+
+
+def _check_checkpoint(
+    path: Path, config: dict | None, last_episode: _Episode | None, *, deterministic: bool
+) -> None:
     try:
         state = torch.load(path, map_location="cpu", weights_only=True)
     except (
@@ -257,25 +416,64 @@ def _check_checkpoint(path: Path, config: dict | None) -> None:
     try:
         with torch.random.fork_rng(devices=[]):
             ActiveInferenceAgent(restore_config).load_state(state)
-    except (OverflowError, RuntimeError, TypeError) as error:
+    except (OverflowError, RuntimeError, TypeError, ValueError) as error:
         raise ValueError(f"could not restore checkpoint: {error}") from error
+    if last_episode is not None:
+        # Both artifacts serialize the same post-update tensors as numeric lists.
+        if state["beliefs"]["mean"] != last_episode.final_belief:
+            raise ValueError(
+                "checkpoint belief mean disagrees with the final episode's last belief"
+            )
+        if deterministic and state["policy"]["action_mean"] != last_episode.actions[-1]:
+            raise ValueError("checkpoint action mean disagrees with the final deterministic action")
 
 
-class _ReportImages(HTMLParser):
+class _ReportContents(HTMLParser):
     def __init__(self):
         super().__init__()
         self.sources: list[str | None] = []
+        self.metrics: dict[str, list[str]] = {}
+        self._label: str | None = None
+        self._field: str | None = None
+        self._text: list[str] = []
+        self._reading_text = False
 
     def handle_starttag(self, tag, attrs):
         if tag == "img":
             self.sources.append(dict(attrs).get("src"))
+        if tag == "dt" or (tag == "dd" and self._label is not None):
+            self._field = tag
+            self._text.clear()
+            self._reading_text = True
+        elif self._field == "dd":
+            # The summary value is the text before its description span.
+            self._reading_text = False
+        elif self._field is None:
+            self._label = None
+
+    def handle_endtag(self, tag):
+        if tag == self._field:
+            text = "".join(self._text).strip()
+            if tag == "dt":
+                self._label = text
+            elif self._label is not None:
+                self.metrics.setdefault(self._label, []).append(text)
+                self._label = None
+            self._field = None
+            self._reading_text = False
+        elif self._field is None:
+            self._label = None
+
+    def handle_data(self, data):
+        if self._reading_text:
+            self._text.append(data)
 
 
-def _check_report(path: Path) -> None:
+def _check_report(path: Path, metrics: dict | None, config: dict | None) -> None:
     text = path.read_text(encoding="utf-8").strip()
     if text[:15].lower() != "<!doctype html>" or text[-7:].lower() != "</html>":
         raise ValueError("expected a complete HTML report")
-    parser = _ReportImages()
+    parser = _ReportContents()
     parser.feed(text)
     parser.close()
     if len(parser.sources) != len(_REPORT_PLOTS):
@@ -284,6 +482,7 @@ def _check_report(path: Path) -> None:
         )
 
     prefix = "data:image/png;base64,"
+    seen: set[bytes] = set()
     for source, plot in zip(parser.sources, _REPORT_PLOTS):
         if not source or not source.startswith(prefix):
             raise ValueError(f"expected an embedded PNG for {plot}")
@@ -297,12 +496,29 @@ def _check_report(path: Path) -> None:
                 raise ValueError(f"embedded {plot} does not match the saved plot")
         except FileNotFoundError as error:
             raise ValueError(f"saved plot for embedded {plot} is missing") from error
+        digest = sha256(embedded).digest()
+        if digest in seen:
+            raise ValueError(f"embedded {plot} duplicates another report plot")
+        seen.add(digest)
+
+    if config is not None:
+        candidates = str(config["num_rollouts"])
+        if parser.metrics.get("Candidates per step") != [candidates]:
+            raise ValueError(
+                f"Candidates per step disagrees with config.json (expected {candidates})"
+            )
+    if metrics is not None:
+        expected = (
+            ("Recorded steps", str(len(metrics["timesteps"]))),
+            ("Mean VFE", f"{np.mean(metrics['vfe'], dtype=np.float64):.4f}"),
+            ("Mean weighted EFE", f"{np.mean(metrics['efe'], dtype=np.float64):.4f}"),
+        )
+        for label, value in expected:
+            if parser.metrics.get(label) != [value]:
+                raise ValueError(f"{label} disagrees with metrics.json (expected {value})")
 
 
 def _check_media(path: Path, *, expected_frames: int | None = None) -> None:
-    if path.suffix == ".html":
-        _check_report(path)
-        return
     image_format = path.suffix[1:].upper()
     trailer = _IMAGE_TRAILERS[image_format]
     with path.open("rb") as file:
@@ -328,6 +544,17 @@ def _check_media(path: Path, *, expected_frames: int | None = None) -> None:
             raise ValueError(f"invalid {image_format} image: {error}") from error
 
 
+def _sweep_start(episode: _Episode, config: dict) -> tuple[list[float], list[float]]:
+    dtype = getattr(torch, config["dtype"].removeprefix("torch."))
+    eps = torch.finfo(dtype).eps
+    position, tolerance = [], []
+    for observation, action in zip(episode.observations[0], episode.actions[0]):
+        movement = 0.1 * action
+        position.append(observation - movement)
+        tolerance.append(eps * (1.0 + abs(observation) + abs(movement)))
+    return position, tolerance
+
+
 class _ArtifactValidator:
     def __init__(self, work_dir: Path):
         self.work_dir = work_dir
@@ -343,7 +570,7 @@ class _ArtifactValidator:
             self.errors.append(f"{name}: {error}")
         return None
 
-    def experiment(self, directory: Path, example: _Example, weights=None) -> None:
+    def experiment(self, directory: Path, example: _Example, weights=None) -> _RunEvidence:
         config_path = directory / "config/config.json"
         config = self.check(config_path, _read_config)
         if (
@@ -361,27 +588,34 @@ class _ArtifactValidator:
         episodes = []
         last_episode = None
         for path in expected:
-            last_episode = self.check(path, lambda file: _read_episode(file, config))
+            last_episode = self.check(path, lambda file: _read_episode(file, config, example))
             if last_episode is not None:
                 episodes.append(last_episode)
         if len(episodes) != example.episodes:
             episodes.clear()
-        self.check(
+        metrics = self.check(
             directory / "logs/metrics.json",
-            lambda file: _read_metrics(file, episodes, example.custom_metric),
+            lambda file: _read_metrics(file, episodes, example),
         )
         self.check(
             directory / "checkpoints/final_checkpoint.pt",
-            lambda file: _check_checkpoint(file, config),
+            lambda file: _check_checkpoint(
+                file, config, last_episode, deterministic=example.deterministic
+            ),
         )
         for filename in example.plots:
-            self.check(directory / "visualizations" / filename, _check_media)
+            path = directory / "visualizations" / filename
+            if path.suffix == ".html":
+                self.check(path, lambda file: _check_report(file, metrics, config))
+            else:
+                self.check(path, _check_media)
         expected_frames = last_episode.steps if last_episode is not None else None
         for filename in example.animations:
             self.check(
                 directory / "animations" / filename,
                 lambda file: _check_media(file, expected_frames=expected_frames),
             )
+        return _RunEvidence(config, episodes)
 
     def validate(self, example: _Example) -> None:
         directory = self.work_dir / "output" / example.output_name
@@ -391,8 +625,50 @@ class _ArtifactValidator:
             for path in sorted(directory.glob("*/")):
                 if path.name not in runs:
                     self.errors.append(f"{path.relative_to(self.work_dir)}: unexpected balance run")
+            reference = reference_start = None
             for subrun, weights in runs.items():
-                self.experiment(directory / subrun, example, weights)
+                run_dir = directory / subrun
+                run = self.experiment(run_dir, example, weights)
+                config = run.config
+                if config is None:
+                    continue
+                path = run_dir.relative_to(self.work_dir)
+                if config["seed"] != SWEEP_SEED:
+                    self.errors.append(f"{path}/config/config.json: expected seed {SWEEP_SEED}")
+                if reference is None:
+                    reference = config
+                else:
+                    changed = sorted(
+                        key
+                        for key in config
+                        if key not in ("seed", "epistemic_weight", "pragmatic_weight")
+                        and config[key] != reference[key]
+                    )
+                    if changed:
+                        self.errors.append(
+                            f"{path}/config/config.json: "
+                            f"non-weight settings differ across comparison arms: {', '.join(changed)}"
+                        )
+                if not run.episodes:
+                    continue
+                position, tolerance = _sweep_start(run.episodes[0], config)
+                if not all(map(math.isfinite, position)):
+                    self.errors.append(
+                        f"{path}/data/episode_0000.json: non-finite initial position"
+                    )
+                    continue
+                if reference_start is None:
+                    reference_start = position, tolerance
+                else:
+                    first, first_tolerance = reference_start
+                    if any(
+                        not math.isclose(a, b, rel_tol=0.0, abs_tol=a_tol + b_tol)
+                        for a, b, a_tol, b_tol in zip(position, first, tolerance, first_tolerance)
+                    ):
+                        self.errors.append(
+                            f"{path}/data/episode_0000.json: initial position differs across "
+                            "comparison arms"
+                        )
         else:
             self.experiment(directory, example)
 

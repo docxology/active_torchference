@@ -16,12 +16,13 @@ See the maintained [API reference](API.md) for current interfaces and the
   shape `[num_rollouts]` and step costs with shape `[horizon, num_rollouts]`,
   plus diagnostics. `plan()` uses the mean of the horizon sums to update
   the policy, not the minimum.
-- `ExpectedFreeEnergy.compute()` is a direct calculator, not a rollout. Its
-  explicit `state_entropy` argument is a cost: it reports `epistemic` as
-  `-state_entropy`, so the weighted entropy adds to the total cost. Its
-  `pragmatic` term is the Gaussian goal log likelihood at `predicted_obs`.
-  It does not estimate the planner's information proxy from
-  `predicted_obs_std`.
+- `ExpectedFreeEnergy.compute()` is a direct calculator, not a rollout.
+  Without `state_entropy`, it reports `epistemic` as the diagonal
+  information proxy `0.5 * sum(log1p(precision_obs * predicted_obs_std**2))`.
+  With `state_entropy`, it instead reports `-state_entropy` and does not
+  use `predicted_obs_std`; a positive epistemic weight then makes entropy
+  a cost. The `pragmatic` term is the Gaussian goal log likelihood at
+  `predicted_obs`.
 
 For the formulas, sampling semantics, and a controlled seeded comparison,
 see [belief and policy updates](BELIEF_AND_POLICY_UPDATES.md). The

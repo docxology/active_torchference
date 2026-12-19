@@ -1,12 +1,13 @@
 """Active Inference agent with action-perception loop."""
 
+from collections.abc import Mapping
 from math import isfinite
 
 import torch
 from typing import Any, Dict, Optional, Tuple
 from active_torchference.config import Config
 from active_torchference.beliefs import BeliefState, GenerativeModel
-from active_torchference.policy import PolicyEvaluator, TransitionModel
+from active_torchference.policy import PolicyEvaluator, TransitionModel, _tempered_action_std
 from active_torchference.free_energy import VariationalFreeEnergy, ExpectedFreeEnergy
 
 
@@ -34,6 +35,76 @@ def _cpu_snapshot(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _cpu_snapshot(item) for key, item in value.items()}
     return value
+
+
+def _reject_inference_mode() -> None:
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            "agent optimization is not supported in torch.inference_mode(); "
+            "use torch.no_grad() instead"
+        )
+
+
+def _require_finite_gradients(gradients: tuple[torch.Tensor | None, ...], objective: str) -> None:
+    finite = None
+    for gradient in gradients:
+        if gradient is not None:
+            check = gradient.isfinite().all()
+            finite = check if finite is None else finite & check
+    if finite is not None and not finite.item():
+        raise FloatingPointError(f"{objective} gradients became non-finite")
+
+
+def _checkpoint_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"checkpoint {name} must be a mapping")
+    return value
+
+
+def _require_checkpoint_keys(
+    values: Mapping[str, Any], targets: Mapping[str, Any], name: str
+) -> None:
+    missing = targets.keys() - values.keys()
+    unexpected = values.keys() - targets.keys()
+    if missing or unexpected:
+        raise ValueError(
+            f"checkpoint {name} has incorrect keys: "
+            f"missing {sorted(missing)}, unexpected {sorted(unexpected, key=repr)}"
+        )
+
+
+def _checkpoint_tensor(value: Any, target: torch.Tensor, name: str) -> torch.Tensor:
+    try:
+        source = torch.as_tensor(value)
+    except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+        raise ValueError(f"checkpoint {name} must be a real numeric tensor") from exc
+    if source.is_complex():
+        raise ValueError(f"checkpoint {name} must contain only real values")
+    if source.shape != target.shape:
+        raise ValueError(
+            f"checkpoint {name} must have shape {tuple(target.shape)}, got {tuple(source.shape)}"
+        )
+    if source.layout != torch.strided:
+        raise ValueError(f"checkpoint {name} must be a dense tensor")
+
+    try:
+        if isinstance(value, (list, tuple)):
+            # Parse serialized vectors directly in the target dtype when it
+            # differs from the inferred dtype, without rounding through it.
+            restored = (
+                source.to(device=target.device)
+                if source.dtype == target.dtype
+                else torch.as_tensor(value, dtype=target.dtype, device=target.device)
+            )
+        else:
+            # A tensor supplied in memory may share storage with live state.
+            restored = source.to(target, copy=True)
+        finite = restored.isfinite().all().item()
+    except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+        raise ValueError(f"checkpoint {name} could not be read as {target.dtype}") from exc
+    if not finite:
+        raise ValueError(f"checkpoint {name} must contain only finite values in {target.dtype}")
+    return restored
 
 
 class ActiveInferenceAgent:
@@ -84,9 +155,13 @@ class ActiveInferenceAgent:
 
         self.history = _new_history()
 
+    def _observation_vector(self, value: torch.Tensor) -> torch.Tensor:
+        return value.unsqueeze(0) if value.ndim == 0 and self.config.obs_dim == 1 else value
+
     def _prepare_observation(self, value: torch.Tensor, name: str) -> torch.Tensor:
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor")
+        value = self._observation_vector(value)
         expected_shape = (self.config.obs_dim,)
         if value.shape != expected_shape:
             raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(value.shape)}")
@@ -98,6 +173,7 @@ class ActiveInferenceAgent:
             raise ValueError(f"{name} must contain only finite values in {self.config.dtype}")
         return value
 
+    @torch.enable_grad()
     def perceive(
         self, observation: torch.Tensor, num_iterations: Optional[int] = None
     ) -> Dict[str, Any]:
@@ -107,12 +183,13 @@ class ActiveInferenceAgent:
         Iteratively minimizes VFE to update belief state distribution.
 
         Args:
-            observation: New observation from environment.
+            observation: New observation vector, or a scalar if obs_dim is one.
             num_iterations: Number of VFE minimization iterations (uses config default if None).
 
         Returns:
-            Dictionary with perception info.
+            Dictionary with perception info. VFE uses float32 for low-precision beliefs.
         """
+        _reject_inference_mode()
         observation = self._prepare_observation(observation, "observation")
         if num_iterations is None:
             num_iterations = self.config.num_belief_iterations
@@ -123,24 +200,33 @@ class ActiveInferenceAgent:
         ):
             raise ValueError("num_iterations must be a positive integer")
 
-        belief_params = (self.beliefs.mean.requires_grad_(), self.beliefs.log_std.requires_grad_())
-        prior_std = self.beliefs.prior_std
+        belief_mean = self.beliefs.mean.requires_grad_()
+        belief_log_std = self.beliefs.log_std.requires_grad_()
+        # Widen before exponentiation so the std gradient need not fit in the
+        # storage dtype before the exp backward computes the log-std gradient.
+        dtype = belief_log_std.dtype
+        vfe_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        observation = observation.to(dtype=vfe_dtype)
+        prior_mean = self.beliefs.prior_mean.to(dtype=vfe_dtype)
+        prior_std = self.beliefs.prior_log_std.to(dtype=vfe_dtype).exp()
         vfe_history = []
 
         for _ in range(num_iterations):
             vfe, vfe_components = self.vfe_calculator.compute(
                 observation=observation,
-                belief_mean=self.beliefs.mean,
-                belief_std=self.beliefs.std,
-                predicted_obs=self.generative_model(self.beliefs.mean),
-                prior_mean=self.beliefs.prior_mean,
+                belief_mean=belief_mean.to(dtype=vfe_dtype),
+                belief_std=belief_log_std.to(dtype=vfe_dtype).exp(),
+                predicted_obs=self.generative_model(belief_mean).to(dtype=vfe_dtype),
+                prior_mean=prior_mean,
                 prior_std=prior_std,
             )
             objective = vfe.item()
             if not isfinite(objective):
                 raise FloatingPointError("variational free energy became non-finite")
             vfe_history.append(objective)
-            self.beliefs.update(torch.autograd.grad(vfe, belief_params))
+            gradients = torch.autograd.grad(vfe, (belief_mean, belief_log_std))
+            _require_finite_gradients(gradients, "variational free energy")
+            self.beliefs.update(gradients)
 
         with torch.no_grad():
             final_predicted_obs = self.generative_model(self.beliefs.mean)
@@ -166,12 +252,16 @@ class ActiveInferenceAgent:
         policies. The minimum-EFE candidate is reported only as a diagnostic.
 
         Args:
-            preferred_obs: Goal/preferred observations.
+            preferred_obs: Goal vector, or a scalar if obs_dim is one.
 
         Returns:
             Dictionary with planning info.
         """
-        preferred_obs = self._prepare_observation(preferred_obs, "preferred_obs")
+        _reject_inference_mode()
+        return self._plan(self._prepare_observation(preferred_obs, "preferred_obs"))
+
+    @torch.enable_grad()
+    def _plan(self, preferred_obs: torch.Tensor) -> Dict[str, Any]:
         current_belief_mean = self.beliefs.mean.detach()
         with torch.no_grad():
             current_belief_std = self.beliefs.std
@@ -197,11 +287,11 @@ class ActiveInferenceAgent:
             if not mean_efe.requires_grad:
                 continue
 
-            grad_mean, grad_log_std = torch.autograd.grad(
-                mean_efe, policy_params, allow_unused=True
-            )
+            gradients = torch.autograd.grad(mean_efe, policy_params, allow_unused=True)
+            grad_mean, grad_log_std = gradients
             if grad_mean is None and grad_log_std is None:
                 continue
+            _require_finite_gradients(gradients, "expected free energy")
             policy.update_policy(
                 (
                     grad_mean if grad_mean is not None else torch.zeros_like(policy_params[0]),
@@ -250,32 +340,39 @@ class ActiveInferenceAgent:
         Execute full action-perception loop step.
 
         Args:
-            observation: New observation from environment.
-            preferred_obs: Goal/preferred observations.
+            observation: New observation vector, or a scalar if obs_dim is one.
+            preferred_obs: Goal vector, or a scalar if obs_dim is one.
             deterministic: If True, select mean action.
 
         Returns:
             Tuple of (action, info_dict).
         """
-        # Validate before perception mutates beliefs, but let plan overrides see the original goal.
-        self._prepare_observation(preferred_obs, "preferred_obs")
+        _reject_inference_mode()
+        plan = self.plan
+        if getattr(plan, "__func__", None) is _STOCK_PLAN:
+            # Fail before perception for the base planner. Overrides own
+            # preprocessing and must see the original goal.
+            preferred_obs = self._prepare_observation(preferred_obs, "preferred_obs")
+            plan = self._plan
         perception_info = self.perceive(observation)
-        planning_info = self.plan(preferred_obs)
+        planning_info = plan(preferred_obs)
         action = self.act(deterministic=deterministic)
         info = {**perception_info, **planning_info, "action": action}
+        if isinstance(observation, torch.Tensor):
+            observation = self._observation_vector(observation)
 
         for key, value in (
             ("observations", observation),
             ("actions", action),
-            ("beliefs", info["belief_mean"]),
-            ("belief_stds", info["belief_std"]),
-            ("vfe", info["vfe"]),
-            ("efe", info["efe"]),
-            ("efe_per_policy", info["efe_per_policy"]),
-            ("efe_per_policy_per_timestep", info["efe_per_policy_per_timestep"]),
-            ("efe_components", info["efe_components"]),
-            ("action_samples", info["action_samples"]),
-            ("best_policy_idx", info["best_policy_idx"]),
+            ("beliefs", perception_info["belief_mean"]),
+            ("belief_stds", perception_info["belief_std"]),
+            ("vfe", perception_info["vfe"]),
+            ("efe", planning_info["efe"]),
+            ("efe_per_policy", planning_info["efe_per_policy"]),
+            ("efe_per_policy_per_timestep", planning_info["efe_per_policy_per_timestep"]),
+            ("efe_components", planning_info["efe_components"]),
+            ("action_samples", planning_info["action_samples"]),
+            ("best_policy_idx", planning_info["best_policy_idx"]),
         ):
             self.history[key].append(_cpu_snapshot(value))
 
@@ -314,51 +411,73 @@ class ActiveInferenceAgent:
             "config": self.config.to_dict(),
         }
 
+    @torch.no_grad()
     def load_state(self, state_dict: Dict):
         """
-        Load agent state from dictionary.
+        Restore a checkpoint into this agent and start a fresh history.
 
-        Args:
-            state_dict: Dictionary with agent state.
+        The live configuration is unchanged. Legacy checkpoints may omit the
+        model weights or both prior vectors, leaving those live values intact.
         """
-        # Legacy checkpoints have no weights. Keep the target agent's models in that case.
-        if "models" in state_dict:
-            self.generative_model.load_state_dict(state_dict["models"]["generative"])
-            self.transition_model.load_state_dict(state_dict["models"]["transition"])
+        checkpoint = _checkpoint_mapping(state_dict, "state")
+        beliefs = _checkpoint_mapping(checkpoint.get("beliefs"), "beliefs")
+        policy = _checkpoint_mapping(checkpoint.get("policy"), "policy")
+        updates = []
 
-        # Load beliefs
-        beliefs_dict = state_dict["beliefs"]
-        self.beliefs.mean = torch.tensor(
-            beliefs_dict["mean"],
-            device=self.config.device,
-            dtype=self.config.dtype,
-            requires_grad=True,
-        )
-        self.beliefs.log_std = torch.tensor(
-            beliefs_dict["log_std"],
-            device=self.config.device,
-            dtype=self.config.dtype,
-            requires_grad=True,
-        )
+        prior_keys = ("prior_mean", "prior_log_std")
+        has_prior = "prior_mean" in beliefs
+        if has_prior != ("prior_log_std" in beliefs):
+            raise ValueError(
+                "checkpoint beliefs.prior_mean and beliefs.prior_log_std must be provided together"
+            )
+        belief_keys = ("mean", "log_std") + (prior_keys if has_prior else ())
+        for owner, values, name, keys in (
+            (self.beliefs, beliefs, "beliefs", belief_keys),
+            (self.policy_evaluator, policy, "policy", ("action_mean", "action_log_std")),
+        ):
+            for key in keys:
+                field = f"{name}.{key}"
+                if key not in values:
+                    raise ValueError(f"checkpoint {field} is required")
+                target = getattr(owner, key)
+                restored = _checkpoint_tensor(values[key], target, field)
+                if key.endswith("log_std"):
+                    spread = (
+                        _tempered_action_std(restored, self.config.temperature).to(target.dtype)
+                        if key == "action_log_std"
+                        else restored.exp()
+                    )
+                    if not (spread.isfinite() & (spread > 0)).all().item():
+                        raise ValueError(
+                            f"checkpoint {field} must encode a finite positive "
+                            f"standard deviation in {target.dtype}"
+                        )
+                updates.append((target, restored))
 
-        for key in ("prior_mean", "prior_log_std"):
-            if key in beliefs_dict:
-                prior = getattr(self.beliefs, key)
-                prior.copy_(
-                    torch.as_tensor(beliefs_dict[key], dtype=prior.dtype, device=prior.device)
+        if "models" in checkpoint:
+            models = {"generative": self.generative_model, "transition": self.transition_model}
+            weights = _checkpoint_mapping(checkpoint["models"], "models")
+            _require_checkpoint_keys(weights, models, "models")
+            for name, model in models.items():
+                field = f"models.{name}"
+                values = _checkpoint_mapping(weights[name], field)
+                targets = model.state_dict()
+                _require_checkpoint_keys(values, targets, field)
+                updates.extend(
+                    (target, _checkpoint_tensor(values[key], target, f"{field}.{key}"))
+                    for key, target in targets.items()
                 )
 
-        # Load policy
-        policy_dict = state_dict["policy"]
-        self.policy_evaluator.action_mean = torch.tensor(
-            policy_dict["action_mean"],
-            device=self.config.device,
-            dtype=self.config.dtype,
-            requires_grad=True,
-        )
-        self.policy_evaluator.action_log_std = torch.tensor(
-            policy_dict["action_log_std"],
-            device=self.config.device,
-            dtype=self.config.dtype,
-            requires_grad=True,
-        )
+        # Commit only after both models and every supplied vector are validated.
+        for target, restored in updates:
+            if target.is_inference():
+                # set_prior may have created this tensor inside inference mode.
+                with torch.inference_mode():
+                    target.copy_(restored)
+            else:
+                target.copy_(restored)
+        self.history = _new_history()
+
+
+# Preserve the original method so class-level wrappers are also overrides.
+_STOCK_PLAN = ActiveInferenceAgent.plan

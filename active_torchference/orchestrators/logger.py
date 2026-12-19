@@ -3,8 +3,10 @@
 import json
 from contextlib import contextmanager
 from math import isfinite
+from numbers import Integral, Real
 from pathlib import Path
 from statistics import mean, pstdev
+from sys import float_info
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Optional
 
@@ -33,6 +35,49 @@ def _atomic_output(path: Path, *, binary: bool = False):
             temporary_path.unlink(missing_ok=True)
 
 
+def _real_metric_value(value: Any) -> int | float | None:
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return None
+    if isinstance(value, Integral):
+        return int.__int__(value) if isinstance(value, int) else int(value)
+    try:
+        number = float.__float__(value) if isinstance(value, float) else float(value)
+    except OverflowError:
+        return None
+    return number if isfinite(number) else None
+
+
+def _step_metric_value(value: Any, key: str) -> int | float:
+    try:
+        if isinstance(value, torch.Tensor) and value.numel() == 1 and not value.is_complex():
+            value = value.item()
+    except RuntimeError as exc:
+        raise ValueError(f"Step metric {key!r} must be a finite real scalar") from exc
+
+    number = _real_metric_value(value)
+    if number is not None and (
+        isinstance(number, float) or -float_info.max <= number <= float_info.max
+    ):
+        return number
+    raise ValueError(f"Step metric {key!r} must be a finite real scalar")
+
+
+def _custom_metric_value(value: Any, key: str) -> Any:
+    if isinstance(value, torch.Tensor) and not value.is_complex():
+        if value.numel() == 1:
+            value = value.item()
+        elif value.isfinite().all().item():
+            return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_custom_metric_value(item, key) for item in value]
+    if isinstance(value, bool):
+        return value
+    number = _real_metric_value(value)
+    if number is not None:
+        return number
+    raise ValueError(f"Custom metric {key!r} must contain only finite real values")
+
+
 class Logger:
     """
     Logs experiment data, metrics, and agent states.
@@ -56,6 +101,12 @@ class Logger:
         """
         if output_manager is None:
             output_manager = OutputManager(log_dir or "./output", experiment_name)
+        self._run_name = output_manager.experiment_name
+        self._started_run = False
+        self._set_output_manager(output_manager)
+        self._reset_metrics()
+
+    def _set_output_manager(self, output_manager: OutputManager) -> None:
         self.output_manager = output_manager
         self.experiment_name = output_manager.experiment_name
         self.logs_dir = output_manager.logs_dir
@@ -63,32 +114,60 @@ class Logger:
         self.data_dir = output_manager.data_dir
         self.config_dir = output_manager.config_dir
 
-        # Initialize metric storage
+    def _reset_metrics(self) -> None:
         self.metrics = {"timesteps": [], "vfe": [], "efe": [], "distance_to_goal": [], "custom": {}}
-
         self.episode_count = 0
+        self._finished_run = False
+
+    def _start_run(self) -> None:
+        output = self.output_manager
+        # Callers may write metadata while preparing an otherwise fresh run.
+        if self._started_run or any(
+            any(directory.iterdir())
+            for directory in (
+                output.config_dir,
+                output.logs_dir,
+                output.checkpoints_dir,
+                output.data_dir,
+                output.visualizations_dir,
+                output.animations_dir,
+            )
+        ):
+            self._set_output_manager(output.new_run(self._run_name, output_root=output.output_root))
+        self._started_run = True
+        self._reset_metrics()
+
+    def _start_episode(self) -> None:
+        if self._finished_run:
+            self._reset_metrics()
+
+    def _finish_run(self) -> None:
+        self.save_metrics()
+        self._finished_run = True
 
     def log_step(self, timestep: int, agent_info: Dict[str, Any], env_info: Dict[str, Any]):
         """
-        Log data from a single step.
+        Log data from a single step after validating all supplied metrics.
 
         Args:
             timestep: Current timestep.
             agent_info: Information from agent.
             env_info: Information from environment.
         """
-        self.metrics["timesteps"].append(timestep)
+        step = _step_metric_value(timestep, "timestep")
+        sample = [
+            (key, _step_metric_value(source[key], key))
+            for source, key in (
+                (agent_info, "vfe"),
+                (agent_info, "efe"),
+                (env_info, "distance_to_goal"),
+            )
+            if key in source
+        ]
 
-        for source, key in (
-            (agent_info, "vfe"),
-            (agent_info, "efe"),
-            (env_info, "distance_to_goal"),
-        ):
-            if key in source:
-                value = source[key]
-                if isinstance(value, torch.Tensor):
-                    value = value.item()
-                self.metrics[key].append(value)
+        self.metrics["timesteps"].append(step)
+        for key, value in sample:
+            self.metrics[key].append(value)
 
     def log_episode(self, episode_num: int, episode_data: Dict[str, Any]):
         """
@@ -108,15 +187,13 @@ class Logger:
 
         Args:
             key: Metric name.
-            value: Metric value.
+            value: Finite real number, boolean, tensor, or sequence of such values.
         """
-        if key not in self.metrics["custom"]:
-            self.metrics["custom"][key] = []
-
-        if isinstance(value, torch.Tensor):
-            value = value.item() if value.numel() == 1 else value.tolist()
-
-        self.metrics["custom"][key].append(value)
+        value = _custom_metric_value(value, key)
+        custom = self.metrics["custom"]
+        if key not in custom:
+            custom[key] = []
+        custom[key].append(value)
 
     def save_agent_state(self, agent, checkpoint_name: str = "final"):
         """

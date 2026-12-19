@@ -65,21 +65,34 @@ keep new runs separate from tracked artifacts. `--name` is a single
 directory name that must be unused under the chosen root. Omit it to
 generate a fresh name automatically.
 
-Use `python -m active_torchference` for the same CLI. This example reuses
-the resolved agent settings and seed from `trial`, but writes a new run:
+Replay `trial` from the start in a new directory:
+
+```sh
+.venv/bin/active-torchference --replay "$run_root/trial" \
+  --output-root "$run_root" --name replay
+```
+
+`--replay` reads the complete `config/config.json` and `metadata/run.json`
+from the original run, not its checkpoint. Only `--output-root` and
+`--name` may accompany it; the destination must be fresh and outside the
+original run directory. The CLI reuses the recorded seed and run options.
+For reproducibility, use the same code, software versions, device, and
+dtype. See [randomness and reproducibility](ARCHITECTURE.md#randomness-and-reproducibility)
+for what `--deterministic` does and does not control.
+
+To start a new experiment using only the saved agent settings, use
+`--config` and choose the run options yourself. `python -m active_torchference`
+invokes the same CLI:
 
 ```sh
 .venv/bin/python -m active_torchference --environment oscillator --episodes 1 --steps 3 \
   --config "$run_root/trial/config/config.json" --deterministic \
-  --output-root "$run_root" --name replay
+  --output-root "$run_root" --name from-config
 ```
 
 `--config` accepts a JSON object of [Config fields](API.md#configuration).
 `--seed` overrides the config seed; if neither supplies a seed, the CLI
-generates and records one. For replay, match both the configuration and
-the [saved runner options](OUTPUT_STRUCTURE.md), preferably with the same
-software versions, device, and dtype. See [randomness and reproducibility](ARCHITECTURE.md#randomness-and-reproducibility)
-for what `--deterministic` does and does not control.
+generates and records one.
 
 For more workflows, see the [Python API](API.md), the
 [bundled examples](../examples/README.md), and the

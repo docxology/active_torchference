@@ -1,5 +1,7 @@
 """Tests for policy evaluation and selection."""
 
+import math
+
 import pytest
 import torch
 from active_torchference.agent import ActiveInferenceAgent
@@ -256,6 +258,57 @@ def test_action_temperature_scales_stochastic_dispersion_not_mean():
     assert (base_variance > 0).all()
     torch.testing.assert_close(warm_candidates.var(dim=0, correction=0), 4.0 * base_variance)
     torch.testing.assert_close(warm_action - mean, 2.0 * (base_action - mean))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "log_std", "temperature", "rtol"),
+    [
+        (torch.float16, 12.0, 1e-4, 1e-3),
+        (torch.float32, 90.0, 1e-8, 5e-6),
+        (torch.float64, 710.0, 1e-8, 1e-12),
+    ],
+    ids=["float16", "float32", "float64"],
+)
+def test_action_sampling_applies_temperature_before_exponentiation(
+    dtype, log_std, temperature, rtol
+):
+    with torch.random.fork_rng(devices=[]):
+        config = Config(action_dim=2, temperature=temperature, dtype=dtype, device="cpu", seed=42)
+        evaluator = PolicyEvaluator(
+            config, TransitionModel(config), GenerativeModel(config), ExpectedFreeEnergy()
+        )
+        mean = torch.tensor([0.5, -1.0], dtype=config.dtype, device=config.device)
+        with torch.no_grad():
+            evaluator.action_mean.copy_(mean)
+            evaluator.action_log_std.fill_(log_std)
+
+        rng_before = torch.random.get_rng_state()
+        candidates = evaluator.sample_actions(8)
+        selected = evaluator.select_action()
+        rng_after = torch.random.get_rng_state()
+        snapshot = evaluator.select_action(deterministic=True)
+        torch.testing.assert_close(snapshot, mean, rtol=0, atol=0)
+        torch.testing.assert_close(torch.random.get_rng_state(), rng_after)
+
+        torch.random.set_rng_state(rng_before)
+        candidate_noise = torch.randn(
+            8, config.action_dim, dtype=config.dtype, device=config.device
+        )
+        selected_noise = torch.randn_like(mean)
+        torch.testing.assert_close(torch.random.get_rng_state(), rng_after)
+
+    scale = math.exp(log_std + math.log(math.sqrt(temperature)))
+    for draws, noise in ((candidates, candidate_noise), (selected, selected_noise)):
+        assert torch.isfinite(draws).all()
+        expected = (mean.double() + scale * noise.double()).to(dtype)
+        torch.testing.assert_close(draws, expected, rtol=rtol, atol=0)
+
+    grad_mean, grad_log_std = torch.autograd.grad(
+        candidates.sum(), (evaluator.action_mean, evaluator.action_log_std)
+    )
+    torch.testing.assert_close(grad_mean, torch.full_like(mean, candidates.shape[0]))
+    expected_grad = (scale * candidate_noise.double().sum(dim=0)).to(dtype)
+    torch.testing.assert_close(grad_log_std, expected_grad, rtol=rtol, atol=0)
 
 
 @pytest.mark.parametrize("temperature", [0.0, -1.0, float("inf"), float("-inf"), float("nan")])

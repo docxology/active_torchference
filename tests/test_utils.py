@@ -72,6 +72,48 @@ def test_gaussian_log_likelihood_perfect():
     assert torch.isclose(log_like, torch.tensor(0.0))
 
 
+@pytest.mark.parametrize(
+    ("x", "mu", "precision"),
+    [
+        ([256.0], [0.0], 1 / 256),
+        ([192.0, 192.0], [0.0, 0.0], 1 / 256),
+        ([65504.0], [-65504.0], 2.0**-18),
+    ],
+)
+def test_gaussian_log_likelihood_preserves_float16_values_and_gradients(x, mu, precision):
+    observation = torch.tensor(x, dtype=torch.float16, requires_grad=True)
+    mean = torch.tensor(mu, dtype=torch.float16, requires_grad=True)
+
+    log_likelihood = gaussian_log_likelihood(observation, mean, precision)
+    grad_observation, grad_mean = torch.autograd.grad(log_likelihood, (observation, mean))
+
+    difference = observation.detach().double() - mean.detach().double()
+    expected = (-0.5 * precision * difference.square().sum()).half()
+    gradient = (-precision * difference).half()
+    torch.testing.assert_close(log_likelihood, expected, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(grad_observation, gradient, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(grad_mean, -gradient, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("mean_shape", "mean_dtype", "result_dtype"),
+    [
+        ((1,), torch.bfloat16, torch.float32),
+        ((1,), torch.float64, torch.float64),
+        ((), torch.float64, torch.float16),
+    ],
+)
+def test_gaussian_log_likelihood_retains_mixed_dtype_promotion(
+    mean_shape, mean_dtype, result_dtype
+):
+    observation = torch.tensor([256.0], dtype=torch.float16)
+    mean = torch.zeros(mean_shape, dtype=mean_dtype)
+
+    actual = gaussian_log_likelihood(observation, mean, precision=1 / 256)
+
+    torch.testing.assert_close(actual, torch.tensor(-128.0, dtype=result_dtype))
+
+
 def test_softmax():
     """Test temperature-scaled softmax."""
     x = torch.tensor([1.0, 2.0, 3.0])
@@ -119,10 +161,28 @@ def test_softmax_rejects_invalid_temperature(temperature):
         softmax(torch.tensor([1.0, 2.0]), temperature=temperature)
 
 
-def test_softmax_handles_finite_logits_that_overflow_when_scaled_directly():
-    logits = torch.tensor([[1e308, 1e308], [-1e308, 1e308]], dtype=torch.float64)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_softmax_handles_finite_logits_that_overflow_when_scaled_directly(dtype):
+    maximum = torch.finfo(dtype).max
+    logits = torch.tensor([[maximum, maximum], [-maximum, maximum]], dtype=dtype)
     expected = logits.new_tensor([[0.5, 0.5], [0.0, 1.0]])
     torch.testing.assert_close(softmax(logits, temperature=0.25), expected)
+
+
+def test_softmax_preserves_winning_float16_logit_gradient():
+    logits = torch.tensor([0.0, -1.125], dtype=torch.float16, requires_grad=True)
+    temperature = 0.125
+
+    probabilities = softmax(logits, temperature=temperature)
+    (gradient,) = torch.autograd.grad(probabilities[0], logits)
+
+    ratio = math.exp(-1.125 / temperature)
+    winning = 1 / (1 + ratio)
+    derivative = ratio / (1 + ratio) ** 2 / temperature
+    torch.testing.assert_close(probabilities, logits.new_tensor([winning, 1 - winning]))
+    torch.testing.assert_close(
+        gradient, logits.new_tensor([derivative, -derivative]), rtol=1e-3, atol=0.0
+    )
 
 
 def test_kl_divergence_gaussian():
@@ -184,12 +244,62 @@ def test_kl_divergence_is_scale_invariant_with_batched_gradients(dtype, scale):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_kl_divergence_is_finite_when_standard_deviation_ratio_underflows(dtype):
     mean = torch.zeros(1, dtype=dtype)
-    narrow = mean.new_tensor([1e-30])
-    broad = mean.new_tensor([1e30])
+    narrow = mean.new_tensor([1e-30], requires_grad=True)
+    broad = mean.new_tensor([1e30], requires_grad=True)
 
     kl = kl_divergence_gaussian(mean, narrow, mean, broad)
+    grad_narrow, grad_broad = torch.autograd.grad(kl, (narrow, broad))
 
     torch.testing.assert_close(kl, mean.new_tensor(60 * math.log(10) - 0.5))
+    rtol = torch.finfo(dtype).eps
+    torch.testing.assert_close(
+        grad_narrow, narrow.new_tensor([-1 / narrow.item()]), rtol=rtol, atol=0.0
+    )
+    torch.testing.assert_close(
+        grad_broad, broad.new_tensor([1 / broad.item()]), rtol=rtol, atol=0.0
+    )
+
+
+@pytest.mark.parametrize("prior_scale", [2.0**-4, 2.0**4])
+def test_kl_divergence_remains_finite_above_float32_variance_ratio_limit(prior_scale):
+    ratio = 1.25 * 2.0**64
+    mean = torch.zeros(1, dtype=torch.float32)
+    std_q = mean.new_tensor([ratio * prior_scale], requires_grad=True)
+    std_p = mean.new_tensor([prior_scale], requires_grad=True)
+
+    kl = kl_divergence_gaussian(mean, std_q, mean, std_p)
+    grad_q, grad_p = torch.autograd.grad(kl, (std_q, std_p))
+
+    variance_ratio = ratio**2  # Python float64 can represent the unscaled ratio.
+    torch.testing.assert_close(
+        kl, mean.new_tensor(0.5 * (variance_ratio - 1) - math.log(ratio)), rtol=1e-6, atol=0.0
+    )
+    torch.testing.assert_close(
+        grad_q, mean.new_tensor([(ratio - 1 / ratio) / prior_scale]), rtol=1e-6, atol=0.0
+    )
+    expected_grad_p = torch.tensor([(1 - variance_ratio) / prior_scale], dtype=torch.float64)
+    torch.testing.assert_close(grad_p, expected_grad_p.float(), rtol=1e-6, atol=0.0)
+
+
+def test_kl_divergence_preserves_nearly_equal_float32_scales():
+    scale = 2.0**-16
+    ratio = 1 + 2.0**-22
+    mean = torch.zeros(1, dtype=torch.float32)
+    std_q = mean.new_tensor([scale * ratio], requires_grad=True)
+    std_p = mean.new_tensor([scale], requires_grad=True)
+
+    kl = kl_divergence_gaussian(mean, std_q, mean, std_p)
+    grad_q, grad_p = torch.autograd.grad(kl, (std_q, std_p))
+
+    # Python floats provide a float64 reference for the float32 inputs.
+    expected = 0.5 * (ratio**2 - 1.0) - math.log(ratio)
+    torch.testing.assert_close(kl, mean.new_tensor(expected), rtol=1e-6, atol=0.0)
+    torch.testing.assert_close(
+        grad_q, mean.new_tensor([(ratio - 1 / ratio) / scale]), rtol=1e-6, atol=0.0
+    )
+    torch.testing.assert_close(
+        grad_p, mean.new_tensor([(1 - ratio**2) / scale]), rtol=1e-6, atol=0.0
+    )
 
 
 def test_kl_divergence_preserves_bfloat16_variance_signal_and_gradients():

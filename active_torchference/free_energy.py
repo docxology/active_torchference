@@ -7,8 +7,9 @@ import torch
 from torch.nn.functional import softplus
 
 from active_torchference.utils import (
-    gaussian_log_likelihood,
-    kl_divergence_gaussian,
+    _LOW_PRECISION_DTYPES,
+    _gaussian_log_likelihood_working,
+    _kl_divergence_gaussian_working,
     entropy_categorical,
 )
 
@@ -56,23 +57,47 @@ class VariationalFreeEnergy:
 
         Returns:
             Tuple of (total_vfe, components_dict), where likelihood and weighted
-            complexity sum to the total.
+            complexity are the contributions to the total. Mixed-precision
+            contributions retain working precision when the total is wider.
         """
-        # Likelihood term: -E_q[log p(o|s)]
-        # Approximated as -log p(o|mu_q)
-        likelihood_term = -gaussian_log_likelihood(observation, predicted_obs, self.precision_obs)
+        # Likelihood term: -E_q[log p(o|s)], approximated as -log p(o|mu_q).
+        log_likelihood, likelihood_dtype = _gaussian_log_likelihood_working(
+            observation, predicted_obs, self.precision_obs
+        )
+        likelihood_term = -log_likelihood
 
         # Complexity term: weighted KL[q(s)||p(s)]
-        complexity_term = self.precision_prior * kl_divergence_gaussian(
+        kl, complexity_dtype = _kl_divergence_gaussian_working(
             belief_mean, belief_std, prior_mean, prior_std
         )
+        complexity_term = self.precision_prior * kl
 
-        # Total variational free energy
         vfe = likelihood_term + complexity_term
+        likelihood = likelihood_term.detach()
+        complexity = complexity_term.detach()
+        if (
+            likelihood_dtype is not None or complexity_dtype is not None
+        ) and vfe.is_floating_point():
+            # Restore public dtype promotion without narrowing either term
+            # before the sum. A dimensioned float takes precedence over a scalar.
+            public_likelihood_dtype = likelihood_dtype or likelihood.dtype
+            public_complexity_dtype = complexity_dtype or complexity.dtype
+            if likelihood.ndim and not complexity.ndim:
+                vfe_dtype = public_likelihood_dtype
+            elif complexity.ndim and not likelihood.ndim:
+                vfe_dtype = public_complexity_dtype
+            else:
+                vfe_dtype = torch.promote_types(public_likelihood_dtype, public_complexity_dtype)
+            vfe = vfe.to(dtype=vfe_dtype)
+
+            if likelihood_dtype == vfe_dtype:
+                likelihood = likelihood.to(dtype=vfe_dtype)
+            if complexity_dtype == vfe_dtype:
+                complexity = complexity.to(dtype=vfe_dtype)
 
         components = {
-            "likelihood": likelihood_term.detach(),
-            "complexity": complexity_term.detach(),
+            "likelihood": likelihood,
+            "complexity": complexity,
             "vfe": vfe.detach(),
         }
 
@@ -80,27 +105,26 @@ class VariationalFreeEnergy:
 
 
 def _predictive_information(std: torch.Tensor, precision: float) -> torch.Tensor:
+    if std.dtype in _LOW_PRECISION_DTYPES:
+        std = std.float()
     if precision <= 0.0:
         scaled = std * precision
         if precision == 0.0:
             return scaled.sum(dim=-1)
         return 0.5 * torch.log1p(scaled * std).sum(dim=-1)
 
-    promote = std.dtype in (torch.float16, torch.bfloat16)
-    working_std = std.float() if promote else std
-    magnitude = working_std.abs()
+    magnitude = std.abs()
     scale = math.sqrt(precision)
     use_log = magnitude > min(1.0, 1.0 / scale)
 
     # Keep the squared argument bounded near zero and use the log of the
     # variance for large spreads. Mask the inputs before evaluating either path.
-    scaled_small = working_std.masked_fill(use_log, 0.0) * scale
+    scaled_small = std.masked_fill(use_log, 0.0) * scale
     log_variance = 2.0 * torch.where(use_log, magnitude, 1.0).log() + math.log(precision)
     information = torch.where(
         use_log, softplus(log_variance, threshold=40.0), scaled_small.square().log1p()
     )
-    total = 0.5 * information.sum(dim=-1)
-    return total.to(dtype=std.dtype) if promote else total
+    return 0.5 * information.sum(dim=-1)
 
 
 class ExpectedFreeEnergy:
@@ -161,20 +185,35 @@ class ExpectedFreeEnergy:
             diagnostics are unweighted values; the corresponding weights
             multiply them before the sum is negated.
         """
+        epistemic_dtype = None
         if state_entropy is None:
             epistemic_value = _predictive_information(predicted_obs_std, self.precision_obs)
+            if predicted_obs_std.dtype in _LOW_PRECISION_DTYPES:
+                epistemic_dtype = predicted_obs_std.dtype
         else:
             epistemic_value = -state_entropy
 
         # Log preference at the predictive mean (negative goal cost).
-        pragmatic_value = gaussian_log_likelihood(preferred_obs, predicted_obs, self.precision_obs)
+        pragmatic_value, pragmatic_dtype = _gaussian_log_likelihood_working(
+            preferred_obs, predicted_obs, self.precision_obs
+        )
 
-        # Total expected free energy (lower is better for policy selection)
-        efe = -(self.epistemic_weight * epistemic_value + self.pragmatic_weight * pragmatic_value)
+        # Weight before narrowing so subnormal contributions can still affect EFE.
+        weighted_epistemic = self.epistemic_weight * epistemic_value
+        efe = -(weighted_epistemic + self.pragmatic_weight * pragmatic_value)
+        epistemic = epistemic_value.detach()
+        pragmatic = pragmatic_value.detach()
+        if epistemic_dtype is not None:
+            epistemic = epistemic.to(dtype=epistemic_dtype)
+        if pragmatic_dtype is not None:
+            pragmatic = pragmatic.to(dtype=pragmatic_dtype)
+        if epistemic_dtype is not None or pragmatic_dtype is not None:
+            public_epistemic = epistemic if epistemic_dtype is not None else weighted_epistemic
+            efe = efe.to(dtype=torch.result_type(public_epistemic, pragmatic))
 
         components = {
-            "epistemic": epistemic_value.detach(),
-            "pragmatic": pragmatic_value.detach(),
+            "epistemic": epistemic,
+            "pragmatic": pragmatic,
             "efe": efe.detach(),
         }
 

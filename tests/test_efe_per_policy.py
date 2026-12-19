@@ -195,6 +195,61 @@ def test_efe_cubature_predicts_population_moments_across_horizon():
     torch.testing.assert_close(diagnostics["predicted_observations"], means[-1:])
 
 
+@pytest.mark.parametrize(
+    ("offset", "scale", "precision", "epistemic_weight", "expected_score", "expected_goal_grad"),
+    [
+        (0.0, 512.0, 2.0**-8, 1.0, 128.0 - 0.5 * math.log(257.0), -1.0),
+        (1.0, 2.0**-10, 2.0**20, 0.0, 0.125, -512.0),
+    ],
+    ids=["large-observations", "mean-between-half-values"],
+)
+def test_half_efe_scores_cubature_moments_in_working_precision(
+    offset, scale, precision, epistemic_weight, expected_score, expected_goal_grad
+):
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            num_rollouts=3,
+            horizon=1,
+            precision_obs=precision,
+            epistemic_weight=epistemic_weight,
+            dtype=torch.float16,
+            device="cpu",
+            seed=42,
+        )
+        transition = TransitionModel(config)
+        transition.transition_net = torch.nn.Linear(2, 1, bias=False, dtype=config.dtype)
+        projection = torch.nn.Linear(1, 1, dtype=config.dtype)
+        observation = torch.nn.Sequential(torch.nn.ReLU(), projection)
+        with torch.no_grad():
+            transition.transition_net.weight.copy_(torch.eye(1, 2, dtype=config.dtype))
+            projection.weight.fill_(scale)
+            projection.bias.fill_(offset)
+
+        calculator = ExpectedFreeEnergy(
+            precision_obs=config.precision_obs, epistemic_weight=config.epistemic_weight
+        )
+        evaluator = PolicyEvaluator(config, transition, observation, calculator)
+        goal = torch.full((1,), offset, dtype=config.dtype, requires_grad=True)
+        total, per_timestep, diagnostics = evaluator.evaluate_policy(
+            torch.zeros_like(goal), torch.ones_like(goal), goal
+        )
+
+    # The ±1 points yield observations offset + scale and offset. The
+    # predictive mean is offset + scale / 2, even if that mean rounds in half.
+    expected = torch.full((config.num_rollouts,), expected_score, dtype=config.dtype)
+    torch.testing.assert_close(total, expected)
+    torch.testing.assert_close(per_timestep, expected.unsqueeze(0))
+    torch.testing.assert_close(
+        diagnostics["predicted_observations"],
+        torch.full((config.num_rollouts, 1), offset + scale / 2, dtype=config.dtype),
+    )
+    (goal_grad,) = torch.autograd.grad(total.mean(), goal)
+    torch.testing.assert_close(goal_grad, torch.full_like(goal, expected_goal_grad))
+
+
 @pytest.mark.parametrize("spread_shape", [(), (1,), (2,)], ids=["scalar", "singleton", "vector"])
 def test_efe_cubature_isotropic_spread_with_single_batch_models(spread_shape):
     with torch.random.fork_rng(devices=[]):

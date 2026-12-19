@@ -16,6 +16,25 @@ def test_oscillator_initialization():
     assert env.max_steps == 200
 
 
+@pytest.mark.parametrize("parameter", ["frequency", "amplitude"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        "1.0",
+        1j,
+        True,
+        False,
+        pytest.param(10**1000, id="float-overflow"),
+    ],
+)
+def test_oscillator_rejects_invalid_parameters(parameter, value):
+    with pytest.raises(ValueError, match=rf"^{parameter} must be a finite real number$"):
+        OscillatorEnvironment(Config(), **{parameter: value})
+
+
 def test_oscillator_reset():
     """Test oscillator environment reset."""
     config = Config(obs_dim=2, action_dim=2, seed=42)
@@ -58,9 +77,12 @@ def test_oscillator_applies_only_matching_action_axes(action, expected):
     torch.testing.assert_close(env.state, expected)
 
 
-def test_oscillator_goal_motion_and_distance_use_float64_precision():
+@pytest.mark.parametrize(
+    ("frequency", "amplitude"),
+    [(0.173, 1.37), (0, 1.37), (0.173, 0), (-0.173, 1.37), (0.173, -1.37)],
+)
+def test_oscillator_goal_motion_and_distance_use_float64_precision(frequency, amplitude):
     config = Config(obs_dim=3, dtype=torch.float64)
-    frequency, amplitude = 0.173, 1.37
     env = OscillatorEnvironment(config, frequency=frequency, amplitude=amplitude, noise_std=0.0)
     env.reset()
 
