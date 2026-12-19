@@ -620,6 +620,24 @@ def test_verify_checks_complete_state_at_final_periodic_save(
     assert str(periodic) in _assert_invalid(source, path, capsys)
 
 
+def test_verify_checks_mapping_key_types_at_final_periodic_save(
+    tmp_path, capsys, final_periodic_run
+):
+    original_path, original = final_periodic_run
+    source = copytree(original_path, tmp_path.resolve() / "evidence")
+    periodic = source / "checkpoints/episode_20_checkpoint.pt"
+    final = source / _FINAL
+    for path in (periodic, final):
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        state["additional_state"] = {"nested": [{True: "on"}]}
+        torch.save(state, path)
+    _assert_summary(source, original, capsys)
+
+    state["additional_state"]["nested"][0] = {1: "on"}
+    torch.save(state, final)
+    assert f"checkpoint state disagrees with {periodic}" in _assert_invalid(source, final, capsys)
+
+
 def test_verify_accepts_shared_references_at_final_periodic_save(
     tmp_path, capsys, final_periodic_run
 ):

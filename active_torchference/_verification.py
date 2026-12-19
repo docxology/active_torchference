@@ -107,13 +107,49 @@ def _decimal_key(token: str) -> tuple[str, int]:
     return ("-" + coefficient if mantissa.startswith("-") else coefficient), power
 
 
+def _typed_mapping_key(key: Any) -> tuple[Any, ...]:
+    if not isinstance(key, tuple):
+        return type(key), key
+
+    # Keep tuple arity and member types without nesting the signature itself.
+    signature: list[Any] = [type(key), len(key)]
+    stack = [iter(key)]
+    while stack:
+        for member in stack[-1]:
+            signature.append(type(member))
+            if isinstance(member, tuple):
+                signature.append(len(member))
+                stack.append(iter(member))
+                break
+            signature.append(member)
+        else:
+            stack.pop()
+    return tuple(signature)
+
+
 def _first_difference(left: Any, right: Any) -> str | None:
     """Return a JSON Pointer to an unequal value, or None for equality."""
     missing = object()
 
     def object_children(a: dict, b: dict) -> Iterator[tuple[Any, tuple[Any, Any]]]:
-        for key in sorted(a.keys() | b.keys(), key=str):
-            yield key, (a.get(key, missing), b.get(key, missing))
+        if all(type(key) is str for key in chain(a, b)):
+            for key in sorted(a.keys() | b.keys()):
+                yield key, (a.get(key, missing), b.get(key, missing))
+            return
+
+        # A plain key union merges equal keys of different types, such as True and 1.
+        entries = {_typed_mapping_key(key): (key, value, missing) for key, value in a.items()}
+        for key, value in b.items():
+            identity = _typed_mapping_key(key)
+            if identity in entries:
+                key, left_value, _ = entries[identity]
+            else:
+                left_value = missing
+            entries[identity] = (key, left_value, value)
+        for key, left_value, right_value in sorted(
+            entries.values(), key=lambda entry: (str(entry[0]), type(entry[0]).__name__)
+        ):
+            yield key, (left_value, right_value)
 
     # Keep one child iterator per depth, not a frame for every sibling.
     stack: list[Iterator[tuple[Any, tuple[Any, Any]]]] = [iter(((None, (left, right)),))]
