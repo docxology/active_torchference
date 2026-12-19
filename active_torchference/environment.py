@@ -3,7 +3,7 @@
 import math
 from abc import ABC, abstractmethod
 from numbers import Integral, Real
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, Union
 
 import torch
 
@@ -48,6 +48,31 @@ def _noise_std(value: float) -> float:
     ):
         raise ValueError("noise_std must be a finite, non-negative number")
     return float(value)
+
+
+def _finite_real(value: float, name: str) -> float:
+    if isinstance(value, Real) and not isinstance(value, bool):
+        try:
+            value = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(value):
+                return value
+    raise ValueError(f"{name} must be a finite real number")
+
+
+def _new_position(
+    size: int, *, device: Union[torch.device, str], dtype: torch.dtype, random: bool
+) -> torch.Tensor:
+    factory = torch.randn if random else torch.zeros
+    if torch.is_inference_mode_enabled():
+        # Persistent state must remain writable after the caller leaves inference mode.
+        with torch.inference_mode(False):
+            position = factory(size, device=device, dtype=dtype)
+    else:
+        position = factory(size, device=device, dtype=dtype)
+    return position.mul_(0.5) if random else position
 
 
 def _observe_position(position: torch.Tensor, noise_std: float) -> torch.Tensor:
@@ -155,7 +180,9 @@ class ContinuousEnvironment(Environment):
 
     def reset(self) -> torch.Tensor:
         """Reset to random initial position."""
-        self.state = torch.randn(self.config.obs_dim, device=self.device, dtype=self.dtype) * 0.5
+        self.state = _new_position(
+            self.config.obs_dim, device=self.device, dtype=self.dtype, random=True
+        )
         self.time_step = 0
 
         return _observe_position(self.state, self.noise_std)
@@ -336,6 +363,8 @@ class OscillatorEnvironment(Environment):
             amplitude: Oscillation amplitude.
             noise_std: Observation noise standard deviation.
         """
+        frequency = _finite_real(frequency, "frequency")
+        amplitude = _finite_real(amplitude, "amplitude")
         super().__init__(config)
         self.frequency = frequency
         self.amplitude = amplitude
@@ -344,7 +373,9 @@ class OscillatorEnvironment(Environment):
 
     def reset(self) -> torch.Tensor:
         """Reset environment."""
-        self.state = torch.zeros(self.config.obs_dim, device=self.device, dtype=self.dtype)
+        self.state = _new_position(
+            self.config.obs_dim, device=self.device, dtype=self.dtype, random=False
+        )
         self.time_step = 0
 
         return _observe_position(self.state, self.noise_std)

@@ -2,9 +2,27 @@ PYTHON ?= python
 UV ?= uv
 PYTEST_ARGS ?=
 BUILD_DIR ?= dist
-VALIDATION_DIR ?= .validation-run
+VALIDATION_DIR ?=
 QUALITY_PATHS := active_torchference tests examples validation check_installation.py run_all_examples.py
 LINE_LENGTH := 100
+
+UV_BUILD = "$(UV)" build --out-dir
+LINT_FLAGS = --max-line-length=$(LINE_LENGTH) --extend-ignore=E203,W503,E501 $(QUALITY_PATHS)
+FORMAT_FLAGS = --line-length=$(LINE_LENGTH) $(QUALITY_PATHS)
+
+define run_validators
+printf 'Validation directory: %s\n' "$$validation_dir"; \
+cd -- "$$validation_dir"; \
+for plot in validation/outputs/vfe_validation.png validation/outputs/efe_validation.png; do \
+	if [ -e "$$plot" ] || [ -L "$$plot" ]; then \
+		printf 'Refusing to overwrite %s; use a new VALIDATION_DIR\n' "$$validation_dir/$$plot" >&2; \
+		exit 1; \
+	fi; \
+done; \
+export MPLBACKEND=Agg; \
+"$$python" "$$source_dir/validation/validate_vfe_computation.py"; \
+"$$python" "$$source_dir/validation/validate_efe_computation.py"
+endef
 
 .PHONY: help install install-dev check-env test test-verbose test-coverage examples validate \
 	build check check-wheel lint format format-check clean
@@ -22,7 +40,8 @@ help:
 	@echo "  make test             Run all tests"
 	@echo "  make test-verbose     Run tests with verbose output"
 	@echo "  make test-coverage    Run tests with coverage report"
-	@echo "  make validate         Run headless VFE/EFE validators in $(VALIDATION_DIR)"
+	@echo "  make validate         Run headless VFE/EFE validators in a new .validation-run/ directory"
+	@echo "                        (set VALIDATION_DIR to choose the destination)"
 	@echo ""
 	@echo "Build:"
 	@echo "  make build            Build the source distribution and wheel with uv"
@@ -39,7 +58,7 @@ help:
 	@echo "  make format-check     Check formatting without changing files (Black)"
 	@echo ""
 	@echo "Cleanup:"
-	@echo "  make clean            Remove cache and build files"
+	@echo "  make clean            Remove caches and build metadata; keep evidence and archives"
 
 install:
 	"$(UV)" pip install --python "$(PYTHON)" -e .
@@ -69,28 +88,42 @@ examples:
 	"$(PYTHON)" run_all_examples.py
 
 validate:
-	mkdir -p -- "$(VALIDATION_DIR)"
-	set -eu; \
+	@set -eu; \
 	python="$(PYTHON)"; \
-	case "$$python" in /*) ;; */*) python="$(CURDIR)/$$python";; esac; \
-	cd "$(VALIDATION_DIR)"; \
-	export MPLBACKEND=Agg; \
-	"$$python" "$(CURDIR)/validation/validate_vfe_computation.py"; \
-	"$$python" "$(CURDIR)/validation/validate_efe_computation.py"
+	source_dir="$(CURDIR)"; \
+	case "$$python" in /*) ;; */*) python="$$source_dir/$$python";; esac; \
+	validation_dir="$(VALIDATION_DIR)"; \
+	if [ -n "$$validation_dir" ]; then \
+		mkdir -p -- "$$validation_dir"; \
+	else \
+		mkdir -p -- .validation-run; \
+		validation_dir=$$(mktemp -d .validation-run/run.XXXXXX); \
+	fi; \
+	$(run_validators)
 
 build:
-	"$(UV)" build --out-dir "$(BUILD_DIR)"
+	$(UV_BUILD) "$(BUILD_DIR)"
 
 check: test validate lint format-check
 
 # Stage the sdist's test inputs without its package source.
+# Keep this recipe nonrecursive so a dry run does not create scratch artifacts.
+# Keep temporary build inputs outside the checkout so the sdist can't include them.
 check-wheel:
 	set -eu; \
 	unset PYTHONPATH PYTHONHOME; \
 	export MPLBACKEND=Agg; \
-	scratch=$$(mktemp -d "$${TMPDIR:-/tmp}/active-torchference-wheel.XXXXXX"); \
+	checkout=$$(pwd -P); \
+	temp_root=$$(CDPATH= cd -- "$${TMPDIR:-/tmp}" && pwd -P); \
+	case "$$temp_root/" in "$${checkout%/}/"*) temp_root=$$(cd /tmp && pwd -P);; esac; \
+	case "$$temp_root/" in "$${checkout%/}/"*) \
+		echo "Set TMPDIR to a directory outside the checkout" >&2; exit 1;; \
+	esac; \
+	scratch=$$(mktemp -d "$$temp_root/active-torchference-wheel.XXXXXX"); \
 	trap 'rm -rf -- "$$scratch"' EXIT; \
-	$(MAKE) build BUILD_DIR="$$scratch/dist"; \
+	mkdir "$$scratch/tmp"; \
+	export TMPDIR="$$scratch/tmp"; \
+	$(UV_BUILD) "$$scratch/dist"; \
 	set -- "$$scratch"/dist/*.tar.gz; \
 	if [ "$$#" -ne 1 ] || [ ! -f "$$1" ]; then \
 		echo "Expected exactly one built source distribution in $$scratch/dist" >&2; exit 1; \
@@ -113,30 +146,46 @@ check-wheel:
 		"$$scratch/venv/bin/active-torchference" \
 			--environment oscillator --episodes 1 --steps 3 --seed 42 --deterministic \
 			--output-root "$$scratch/runs" --name wheel-smoke > summary.json; \
-		"$$python" -I -c 'import json; from pathlib import Path; \
+		original=$$("$$python" -I -c 'import json; from pathlib import Path; \
 		    summary = json.loads(Path("summary.json").read_text()); \
 		    assert (summary["episodes"], summary["total_steps"]) == (1, 3), summary; \
-		    assert Path(summary["experiment_dir"], "checkpoints", "final_checkpoint.pt").is_file(), summary' ); \
+		    assert Path(summary["experiment_dir"], "checkpoints", "final_checkpoint.pt").is_file(), summary; \
+		    print(summary["experiment_dir"])'); \
+		replay="$$scratch/replays/wheel-replay"; \
+		"$$scratch/venv/bin/active-torchference" \
+			--replay "$$original" --output-root "$$scratch/replays" --name wheel-replay > replay-summary.json; \
+		"$$python" -I -c 'import json, sys; from pathlib import Path; \
+		    summary = json.loads(Path("replay-summary.json").read_text()); \
+		    assert Path(summary["experiment_dir"]).samefile(sys.argv[1]), summary; \
+		    assert (summary["episodes"], summary["total_steps"]) == (1, 3), summary' "$$replay"; \
+		cmp "$$original/logs/metrics.json" "$$replay/logs/metrics.json"; \
+		cmp "$$original/data/episode_0000.json" "$$replay/data/episode_0000.json" ); \
 	( cd "$$scratch/checks"; \
 		"$$python" -E -c 'from pathlib import Path; from sysconfig import get_path; \
 		    import active_torchference; \
 		    package = Path(active_torchference.__file__).resolve(); \
 		    assert package.is_relative_to(Path(get_path("purelib")).resolve()), package'; \
 		"$$python" -I check_installation.py; \
-		$(MAKE) test validate PYTHON="$$python" VALIDATION_DIR="$$scratch/validation" ); \
-	$(MAKE) lint format-check PYTHON="$$python"
+		"$$python" -m pytest $(PYTEST_ARGS); \
+		source_dir="$$scratch/checks"; \
+		validation_dir="$$scratch/validation"; \
+		mkdir "$$validation_dir"; \
+		$(run_validators) ); \
+	"$$python" -m flake8 $(LINT_FLAGS); \
+	"$$python" -m black --check $(FORMAT_FLAGS)
 
 lint:
-	"$(PYTHON)" -m flake8 --max-line-length=$(LINE_LENGTH) --extend-ignore=E203,W503,E501 $(QUALITY_PATHS)
+	"$(PYTHON)" -m flake8 $(LINT_FLAGS)
 
 format:
-	"$(PYTHON)" -m black --line-length=$(LINE_LENGTH) $(QUALITY_PATHS)
+	"$(PYTHON)" -m black $(FORMAT_FLAGS)
 
 format-check:
-	"$(PYTHON)" -m black --check --line-length=$(LINE_LENGTH) $(QUALITY_PATHS)
+	"$(PYTHON)" -m black --check $(FORMAT_FLAGS)
 
 clean:
-	rm -rf -- build dist active_torchference.egg-info .pytest_cache htmlcov .validation-run validation/__pycache__
+	rm -rf -- active_torchference.egg-info .pytest_cache .mypy_cache htmlcov __pycache__
 	rm -f -- .coverage
-	find active_torchference examples tests -type d -name __pycache__ -prune -exec rm -rf -- {} +
+	find active_torchference examples tests validation -path validation/outputs -prune -o \
+		-type d -name __pycache__ -prune -exec rm -rf -- {} +
 

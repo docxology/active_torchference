@@ -14,21 +14,28 @@ contains the following files after a successful run:
 | `checkpoints/final_checkpoint.pt` | Final agent state written with `torch.save`. Use `torch.load(..., weights_only=True)` as shown in [restoring an agent](API.md#restoring-an-agent). |
 
 The summary also reports the effective seed, environment, and
-`vfe_mean` and `efe_mean` across all completed steps. To replay, pass
-`config/config.json` as `--config` and match the environment, episode
-count, step cap, and action mode from `metadata/run.json`. Choose a new
-experiment name or output root; the CLI does not reuse an existing run
-directory.
+`vfe_mean` and `efe_mean` across all completed steps. Use
+[`--replay RUN_DIR`](QUICKSTART.md#run-a-seeded-experiment) to rerun a CLI
+experiment from the start. Replay requires the complete `config/config.json`
+and `metadata/run.json`, with matching recorded seeds, but no checkpoint.
+Only `--output-root` and `--name` can be overridden, and the destination
+must be fresh and outside the source run. Use the same software and
+runtime settings for reproducibility. Use `--config` instead to reuse
+agent configuration while choosing your own runner options.
 
-In Python, `ExperimentRunner.run()` writes the config, episodes, metrics,
-and checkpoint through `Logger(output_manager=...)`. The CLI writes
-`metadata/run.json` separately. `save_every` sets the interval for
-additional checkpoints, named `episode_<number>_checkpoint.pt` with a
-one-based episode count. `OutputManager(..., exist_ok=False)` reserves a
-fresh directory and raises `FileExistsError` if the name is taken; the
-Python default allows reuse of an explicitly named directory for
-compatibility. An automatically generated name always reserves a fresh
-directory.
+In Python, `ExperimentRunner.run()` and `evaluate()` write the config,
+episodes, metrics, and final checkpoint through `Logger(output_manager=...)`.
+The CLI writes `metadata/run.json` separately. Reusing the runner starts a
+fresh persisted run; read the current directory from
+`runner.logger.output_manager.experiment_dir` after each call.
+`run_episode()` does not write artifacts. In `run()`, `save_every` sets
+the interval for additional checkpoints, named
+`episode_<number>_checkpoint.pt` with a one-based episode count.
+
+`OutputManager(..., exist_ok=False)` reserves a fresh directory and raises
+`FileExistsError` if the name is taken; its Python default allows reuse of
+an explicitly named directory for compatibility. An automatically generated
+name always reserves a fresh directory.
 
 Use `OutputManager.new_run("example", output_root="output")` to keep a
 readable name without reusing an existing run: it uses `output/example`
@@ -46,23 +53,20 @@ checkout.
 
 ## Numerical validation
 
-After the [CPU installation](QUICKSTART.md#install), start from the
-repository root and run the validators in a disposable working directory:
+After the [CPU installation](QUICKSTART.md#install), run the headless
+validators from the repository root:
 
 ```sh
-repo=$(pwd -P)
-validation_root=$(mktemp -d "${TMPDIR:-/tmp}/torchference-validation.XXXXXX")
-(
-  cd "$validation_root" || exit
-  MPLBACKEND=Agg "$repo/.venv/bin/python" "$repo/validation/validate_vfe_computation.py" &&
-    MPLBACKEND=Agg "$repo/.venv/bin/python" "$repo/validation/validate_efe_computation.py"
-)
+make validate PYTHON=.venv/bin/python
 ```
 
-The scripts exercise small, seeded CPU cases and write
+By default, each `make validate` invocation creates a unique working
+directory under `.validation-run/`. The scripts exercise small, seeded
+CPU cases and write
 `validation/outputs/vfe_validation.png` and
 `validation/outputs/efe_validation.png` relative to that working directory,
-leaving the checkout's tracked snapshots alone. See the
+leaving the checkout's tracked snapshots alone. `make clean` preserves
+this validation evidence. See the
 [validator guide](../validation/README.md) for the checks and their
 limits, the [manuscript build guide](manuscript-build.md) for figure
 staging, and the [methods note](manuscript/03_evidence.md) for recorded

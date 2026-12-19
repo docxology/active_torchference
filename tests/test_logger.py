@@ -61,6 +61,45 @@ def test_metrics_preserve_float64_and_use_population_statistics(logger):
     }
 
 
+@pytest.mark.parametrize(
+    ("key", "bad_value"),
+    [
+        pytest.param("timestep", float("nan"), id="nonfinite-timestep"),
+        pytest.param("timestep", True, id="boolean-timestep"),
+        pytest.param("vfe", torch.tensor([1.0, 2.0]), id="multiple-vfe-values"),
+        pytest.param("vfe", 1 + 0j, id="complex-vfe"),
+        pytest.param("efe", "1.0", id="string-efe"),
+        pytest.param("distance_to_goal", torch.tensor([float("inf")]), id="nonfinite-distance"),
+    ],
+)
+def test_invalid_step_does_not_leave_partial_metrics(logger, key, bad_value):
+    logger.log_step(0, {"vfe": 2.0}, {})
+    sample = {"timestep": 1, "vfe": 3.0, "efe": 4.0, "distance_to_goal": 0.125}
+    sample[key] = bad_value
+
+    with pytest.raises(ValueError, match=rf"'{key}'.*finite real scalar"):
+        logger.log_step(
+            sample["timestep"],
+            {"vfe": sample["vfe"], "efe": sample["efe"]},
+            {"distance_to_goal": sample["distance_to_goal"]},
+        )
+
+    logger.log_step(
+        torch.tensor([1]),
+        {"vfe": 1.25, "efe": torch.tensor([-0.5])},
+        {"distance_to_goal": torch.tensor(0.75)},
+    )
+    logger.save_metrics()
+    path = logger.output_manager.get_path("logs", "metrics.json")
+    assert json.loads(path.read_bytes()) == {
+        "timesteps": [0, 1],
+        "vfe": [2.0, 1.25],
+        "efe": [-0.5],
+        "distance_to_goal": [0.75],
+        "custom": {},
+    }
+
+
 def test_config_and_episode_are_native_json(logger):
     config = Config(dtype=torch.float64, extra={"enabled": False, "runs": 3, "comment": None})
     logger.save_config(config)
@@ -90,7 +129,8 @@ def test_failed_json_serialization_preserves_artifacts(logger, bad_value, error,
     logger.log_custom("quality", 0.5)
     logger.save_metrics()
     logger.log_episode(0, {"quality": 0.5})
-    logger.log_custom("quality", bad_value)
+    # Strict saves must still reject bad data introduced through the public metrics mapping.
+    logger.metrics["custom"]["quality"].append(bad_value)
 
     manager = logger.output_manager
     for path, write in (
@@ -111,6 +151,56 @@ def test_failed_json_serialization_preserves_artifacts(logger, bad_value, error,
         assert set(path.parent.iterdir()) == {path}
 
     assert logger.get_summary()["episodes"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "1.0",
+        {1},
+        1 + 0j,
+        torch.tensor([1.0, float("nan")]),
+        torch.tensor([1 + 0j, 2 + 0j]),
+        [0.25, (0.5, torch.tensor(float("-inf")))],
+    ],
+    ids=[
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+        "string",
+        "set",
+        "complex",
+        "nonfinite-tensor",
+        "complex-tensor",
+        "nested-nonfinite",
+    ],
+)
+def test_invalid_custom_metric_does_not_mutate_logs(logger, bad_value):
+    logger.log_custom("quality", 0.5)
+
+    for key in ("quality", "new"):
+        with pytest.raises(ValueError, match=rf"Custom metric '{key}'.*finite real values"):
+            logger.log_custom(key, bad_value)
+
+    assert logger.metrics["custom"] == {"quality": [0.5]}
+    logger.log_custom("quality", torch.tensor(0.25, dtype=torch.float64))
+    logger.save_metrics()
+    path = logger.output_manager.get_path("logs", "metrics.json")
+    assert json.loads(path.read_bytes())["custom"] == {"quality": [0.5, 0.25]}
+
+
+def test_custom_metrics_snapshot_nested_values(logger):
+    values = [torch.tensor([0.25, -0.5]), (True, 2)]
+    logger.log_custom("distribution", values)
+    values[0].fill_(float("nan"))
+    values.append(float("inf"))
+
+    logger.save_metrics()
+    path = logger.output_manager.get_path("logs", "metrics.json")
+    assert json.loads(path.read_bytes())["custom"] == {"distribution": [[[0.25, -0.5], [True, 2]]]}
 
 
 @pytest.mark.parametrize(

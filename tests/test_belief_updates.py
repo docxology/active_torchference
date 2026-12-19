@@ -134,6 +134,65 @@ def test_perception_updates_std_toward_a_nondefault_prior():
     assert torch.linalg.vector_norm(info["belief_std"] - prior_std) < initial_error
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_low_precision_perception_widens_exp_before_std_gradient(dtype):
+    with torch.random.fork_rng(devices=[]):
+        agent = ActiveInferenceAgent(
+            Config(
+                dtype=dtype,
+                precision_prior=300.0,
+                learning_rate_beliefs=1e-4,
+                num_belief_iterations=1,
+                num_policy_iterations=1,
+                num_rollouts=2,
+                horizon=1,
+                seed=42,
+            )
+        )
+        beliefs = agent.beliefs
+        beliefs.set_prior(torch.zeros_like(beliefs.mean), torch.full_like(beliefs.mean, 0.03125))
+        with torch.no_grad():
+            beliefs.log_std.fill_(torch.tensor(0.25).log().item())
+            observation = agent.generative_model(beliefs.mean)
+            # Evaluate the analytic KL gradient at the stored log spreads,
+            # then round the gradient and parameter update to the agent dtype.
+            log_variance_ratio = 2.0 * (beliefs.log_std.double() - beliefs.prior_log_std.double())
+            gradient = (agent.config.precision_prior * log_variance_ratio.expm1()).to(dtype)
+            expected_std = beliefs.log_std.add(
+                gradient, alpha=-agent.config.learning_rate_beliefs
+            ).exp()
+
+        _, info = agent.step(observation, observation, deterministic=True)
+
+    assert info["belief_std"].dtype == dtype
+    torch.testing.assert_close(
+        info["belief_std"], expected_std, rtol=torch.finfo(dtype).eps, atol=0
+    )
+    assert torch.isfinite(info["vfe"])
+    if dtype == torch.float16:
+        assert info["belief_std"][0].item() == pytest.approx(0.038, abs=0.0003)
+
+
+def test_nonfinite_belief_gradients_do_not_update_posterior():
+    with torch.random.fork_rng(devices=[]):
+        agent = ActiveInferenceAgent(
+            Config(hidden_dim=1, dtype=torch.float16, precision_prior=300.0, seed=42)
+        )
+    beliefs = agent.beliefs
+    beliefs.set_prior(torch.zeros_like(beliefs.mean), torch.full_like(beliefs.mean, 0.03125))
+    with torch.no_grad():
+        beliefs.mean.fill_(0.0625)
+        beliefs.log_std.fill_(torch.tensor(0.5).log().item())
+        observation = agent.generative_model(beliefs.mean)
+    before = beliefs.to_dict()
+
+    # The loss and mean gradient fit, but the log-std gradient exceeds float16.
+    with pytest.raises(FloatingPointError, match="variational free energy gradients"):
+        agent.perceive(observation, num_iterations=1)
+
+    assert beliefs.to_dict() == before
+
+
 def test_repeated_observations_reduce_vfe():
     """Test that repeated observations of same data reduce VFE."""
     config = Config(num_belief_iterations=5, learning_rate_beliefs=0.1, seed=42)

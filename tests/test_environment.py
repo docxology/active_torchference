@@ -111,6 +111,32 @@ def test_continuous_rejects_malformed_goal(goal):
 
 
 @pytest.mark.parametrize("environment", [ContinuousEnvironment, OscillatorEnvironment])
+def test_continuous_dynamics_step_after_inference_mode_reset(environment):
+    config = Config(obs_dim=2, dtype=torch.float64)
+    env = environment(config, noise_std=0.0)
+    with torch.inference_mode():
+        env.reset()
+        if environment is ContinuousEnvironment:
+            # Continuous reset deliberately samples a random starting position.
+            env.state.zero_()
+
+    action = torch.tensor([1.0, 0.0], dtype=config.dtype, requires_grad=True)
+    first, first_info = env.step(action)
+    second, second_info = env.step(action)
+
+    for step, observation, info in ((1, first, first_info), (2, second, second_info)):
+        expected = torch.tensor([0.1 * step, 0.0], dtype=config.dtype)
+        assert info["time_step"] == step
+        assert not observation.requires_grad and not info["state"].requires_grad
+        torch.testing.assert_close(observation, expected)
+        torch.testing.assert_close(info["state"], expected)
+
+    assert env.time_step == 2
+    assert not env.state.requires_grad
+    torch.testing.assert_close(env.state, second)
+
+
+@pytest.mark.parametrize("environment", [ContinuousEnvironment, OscillatorEnvironment])
 @pytest.mark.parametrize("action", [[], [[1.0, 2.0]], [float("nan")], [1 + 2j]])
 def test_continuous_dynamics_reject_malformed_actions(environment, action):
     env = environment(Config(obs_dim=2), noise_std=0.0)

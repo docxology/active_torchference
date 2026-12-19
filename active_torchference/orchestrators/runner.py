@@ -2,7 +2,10 @@
 
 from copy import deepcopy
 from numbers import Integral
-from typing import Optional, Callable, Dict, Any
+from types import FunctionType, ModuleType
+from typing import Any, Callable, Dict, Optional
+
+import torch
 from tqdm import tqdm
 
 from active_torchference.config import Config
@@ -14,6 +17,38 @@ from active_torchference.orchestrators.logger import Logger
 def _validate_positive_integer(value: int, name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
+
+
+def _callback_snapshot(payload: Any) -> Any:
+    # deepcopy cannot clone tensors attached to an autograd graph.
+    memo: Dict[int, Any] = {}
+    seen = set()
+    pending = [payload]
+    while pending:
+        value = pending.pop()
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(value, torch.Tensor):
+            memo[identity] = value.detach().clone()
+        elif isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            pending.extend(value)
+        elif not isinstance(value, (type, FunctionType, ModuleType)):
+            # Read default instance state, including slots, without invoking custom hooks.
+            state = object.__getstate__(value)
+            if isinstance(state, tuple):
+                attributes, slots = state
+                if attributes is not None:
+                    pending.append(attributes)
+                pending.extend(slots.values())
+            elif state is not None:
+                pending.append(state)
+
+    return deepcopy(payload, memo)
 
 
 class ExperimentRunner:
@@ -54,6 +89,7 @@ class ExperimentRunner:
 
         Args:
             callback: Function with signature (step, agent_info, env_info).
+                Each callback receives its own snapshot of the step data.
         """
         self.step_callbacks.append(callback)
 
@@ -63,7 +99,7 @@ class ExperimentRunner:
 
         Args:
             callback: Function with signature (episode, episode_data), where
-                episode_data is a snapshot separate from the returned results.
+                each callback receives its own snapshot of the episode data.
         """
         self.episode_callbacks.append(callback)
 
@@ -71,7 +107,7 @@ class ExperimentRunner:
         self, max_steps: int = 100, deterministic: bool = False, render: bool = False
     ) -> Dict[str, Any]:
         """
-        Run single episode.
+        Run a single episode and collect step metrics in memory.
 
         Args:
             max_steps: Maximum steps per episode.
@@ -82,6 +118,7 @@ class ExperimentRunner:
             Episode summary data.
         """
         _validate_positive_integer(max_steps, "max_steps")
+        self.logger._start_episode()
         observation = self.environment.reset()
         self.agent.reset()
 
@@ -111,26 +148,23 @@ class ExperimentRunner:
             episode_data["observations"].append(observation.detach().to("cpu", copy=True))
             done = env_info.get("done", False)
             if not isinstance(done, bool):
-                env_info = {**env_info, "done": bool(done)}
+                done = bool(done)
+                env_info = {**env_info, "done": done}
 
             episode_data["total_vfe"] += agent_info["vfe"].item()
             episode_data["total_efe"] += agent_info["efe"].item()
             episode_data["steps"] = step + 1
+            episode_data["done"] = done
 
-            # Logging
             self.logger.log_step(step, agent_info, env_info)
 
-            # Callbacks
             for callback in self.step_callbacks:
-                callback(step, agent_info, env_info)
+                callback(step, *_callback_snapshot((agent_info, env_info)))
 
-            # Render
             if render:
                 self.environment.render()
 
-            # Check termination
-            episode_data["done"] = bool(env_info.get("done", False))
-            if episode_data["done"]:
+            if done:
                 break
 
         # Average metrics
@@ -149,7 +183,7 @@ class ExperimentRunner:
         verbose: bool = True,
     ) -> Dict[str, Any]:
         """
-        Run multiple episodes.
+        Run multiple episodes with fresh metrics and persist their artifacts.
 
         Args:
             num_episodes: Number of episodes to run.
@@ -166,10 +200,9 @@ class ExperimentRunner:
         _validate_positive_integer(max_steps_per_episode, "max_steps_per_episode")
         _validate_positive_integer(save_every, "save_every")
 
-        # Save config
-        self.logger.save_config(self.config)
-
         results = {"episodes": [], "config": self.config.to_dict()}
+        self.logger._start_run()
+        self.logger.save_config(results["config"])
 
         episode_iterator = range(num_episodes)
         if verbose:
@@ -186,11 +219,8 @@ class ExperimentRunner:
             # Log episode
             self.logger.log_episode(episode, episode_data)
 
-            # Callbacks
-            if self.episode_callbacks:
-                callback_data = deepcopy(episode_data)
-                for callback in self.episode_callbacks:
-                    callback(episode, callback_data)
+            for callback in self.episode_callbacks:
+                callback(episode, _callback_snapshot(episode_data))
 
             # Save checkpoint
             if (episode + 1) % save_every == 0:
@@ -208,7 +238,7 @@ class ExperimentRunner:
 
         # Save final state and metrics
         self.logger.save_agent_state(self.agent, checkpoint_name="final")
-        self.logger.save_metrics()
+        self.logger._finish_run()
 
         # Print summary
         if verbose:

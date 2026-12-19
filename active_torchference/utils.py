@@ -39,9 +39,23 @@ def gaussian_log_likelihood(x: torch.Tensor, mu: torch.Tensor, precision: float)
     Returns:
         Log-likelihood values.
     """
-    squared_error = torch.sum((x - mu) ** 2, dim=-1)
-    log_likelihood = -0.5 * precision * squared_error
-    return log_likelihood
+    log_likelihood, result_dtype = _gaussian_log_likelihood_working(x, mu, precision)
+    return log_likelihood.to(dtype=result_dtype) if result_dtype is not None else log_likelihood
+
+
+def _gaussian_log_likelihood_working(
+    x: torch.Tensor, mu: torch.Tensor, precision: float
+) -> tuple[torch.Tensor, torch.dtype | None]:
+    result_dtype = None
+    if x.dtype in _LOW_PRECISION_DTYPES or mu.dtype in _LOW_PRECISION_DTYPES:
+        dtype = torch.result_type(x, mu)
+        if dtype in _LOW_PRECISION_DTYPES:
+            result_dtype = dtype
+            x = x.float() if x.dtype in _LOW_PRECISION_DTYPES else x
+            mu = mu.float() if mu.dtype in _LOW_PRECISION_DTYPES else mu
+
+    squared_error = (x - mu).square().sum(dim=-1)
+    return -0.5 * precision * squared_error, result_dtype
 
 
 def softmax(x: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
@@ -60,12 +74,19 @@ def softmax(x: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         raise ValueError("temperature must be finite and positive")
     if not x.is_floating_point() and not x.is_complex():
         x = x.to(dtype=torch.get_default_dtype())
+    result_dtype = x.dtype
+    widen = result_dtype in _LOW_PRECISION_DTYPES
+    # Backward also needs the wider probabilities: a rounded 1 loses the
+    # winning logit's derivative even when the other probabilities are nonzero.
+    if widen:
+        x = x.float()
     if temperature != 1.0:
         if temperature < 1.0 and x.numel():
             # Shift before magnifying so finite maxima cannot overflow.
             x = x - x.detach().amax(dim=-1, keepdim=True)
         x = x / temperature
-    return torch.softmax(x, dim=-1)
+    probabilities = torch.softmax(x, dim=-1)
+    return probabilities.to(dtype=result_dtype) if widen else probabilities
 
 
 def kl_divergence_gaussian(
@@ -83,6 +104,13 @@ def kl_divergence_gaussian(
     Returns:
         KL divergence with the broadcast batch axes preserved.
     """
+    kl, result_dtype = _kl_divergence_gaussian_working(mu_q, sigma_q, mu_p, sigma_p)
+    return kl.to(dtype=result_dtype) if result_dtype is not None else kl
+
+
+def _kl_divergence_gaussian_working(
+    mu_q: torch.Tensor, sigma_q: torch.Tensor, mu_p: torch.Tensor, sigma_p: torch.Tensor
+) -> tuple[torch.Tensor, torch.dtype | None]:
     result_dtype = None
     dtype = mu_q.dtype
     if dtype == sigma_q.dtype == mu_p.dtype == sigma_p.dtype:
@@ -108,12 +136,22 @@ def kl_divergence_gaussian(
         )
 
     standardized_mean = (mu_q - mu_p) / sigma_p
-    # Work in p's units without forming either variance. Subtracting the
-    # logs also keeps the log ratio finite if sigma_q / sigma_p underflows.
-    log_variance_ratio = 2 * (sigma_q.log() - sigma_p.log())
-    variance_term = log_variance_ratio.expm1() - log_variance_ratio
-    kl = (0.5 * (standardized_mean.square() + variance_term)).sum(dim=-1)
-    return kl.to(dtype=result_dtype) if result_dtype is not None else kl
+    mean_kl = (0.5 * standardized_mean) * standardized_mean
+
+    # Near equal scales, use the relative offset to avoid subtracting logs.
+    std_difference = sigma_q - sigma_p
+    near_scale = std_difference.abs() <= 0.5 * sigma_p
+    ratio_or_offset = torch.where(near_scale, std_difference, sigma_q) / sigma_p
+    near_log_variance = 2 * ratio_or_offset.masked_fill(~near_scale, 0.0).log1p()
+    near_kl = 0.5 * (near_log_variance.expm1() - near_log_variance)
+
+    # Otherwise form half the squared ratio directly. Putting the half before
+    # the square avoids overflow in both the value and the derivative through
+    # the ratio. Separate logs still work when the ratio underflows to zero.
+    half_squared_ratio = (0.5 * ratio_or_offset) * ratio_or_offset
+    far_kl = half_squared_ratio - 0.5 - (sigma_q.log() - sigma_p.log())
+    kl = (mean_kl + torch.where(near_scale, near_kl, far_kl)).sum(dim=-1)
+    return kl, result_dtype if result_dtype != kl.dtype else None
 
 
 def entropy_categorical(probs: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:

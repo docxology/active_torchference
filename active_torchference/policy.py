@@ -6,6 +6,16 @@ from typing import Iterator, List, Optional, Tuple
 import torch
 import torch.nn as nn
 from active_torchference.config import Config
+from active_torchference.utils import _LOW_PRECISION_DTYPES
+
+
+def _tempered_action_std(log_std: torch.Tensor, temperature: float) -> torch.Tensor:
+    """Apply temperature in log space before exponentiation in working precision."""
+    if log_std.dtype in _LOW_PRECISION_DTYPES:
+        return log_std.float().add_(0.5 * math.log(temperature)).exp_()
+    if temperature == 1.0:
+        return log_std.exp()
+    return log_std.add(0.5 * math.log(temperature)).exp_()
 
 
 class TransitionModel(nn.Module):
@@ -97,9 +107,8 @@ class PolicyEvaluator:
         return torch.exp(self.action_log_std)
 
     def _actions_from_noise(self, noise: torch.Tensor) -> torch.Tensor:
-        return torch.addcmul(
-            self.action_mean, self.action_std, noise, value=math.sqrt(self.config.temperature)
-        )
+        scale = _tempered_action_std(self.action_log_std, self.config.temperature)
+        return torch.addcmul(self.action_mean, scale, noise).to(dtype=self.action_mean.dtype)
 
     def sample_actions(self, num_samples: int) -> torch.Tensor:
         """
@@ -223,12 +232,24 @@ class PolicyEvaluator:
         efe_components_history = []
         for _, observations in self._rollout_steps(initial_states, actions, self.config.horizon):
             observations = observations.unflatten(0, (num_policies, num_points))
-            # Population moments over cubature points. std_mean also has a
-            # finite backward pass where the standard deviation is zero.
+            observation_dtype = observations.dtype
+            widen = observation_dtype in _LOW_PRECISION_DTYPES
+            # Keep the population moments in working precision through scoring.
+            if widen:
+                observations = observations.float()
             predicted_obs_std, predicted_obs = torch.std_mean(observations, dim=1, correction=0)
             efe_t, components = self.efe_calculator.compute(
                 predicted_obs, predicted_obs_std, preferred_obs.expand_as(predicted_obs)
             )
+            if widen:
+                score_dtype = torch.promote_types(observation_dtype, preferred_obs.dtype)
+                efe_t = efe_t.to(dtype=score_dtype)
+                components = {
+                    **components,
+                    "epistemic": components["epistemic"].to(dtype=observation_dtype),
+                    "pragmatic": components["pragmatic"].to(dtype=score_dtype),
+                    "efe": efe_t.detach(),
+                }
             efe_per_timestep.append(efe_t)
             efe_components_history.append(components)
 
@@ -246,7 +267,7 @@ class PolicyEvaluator:
             "min_efe": efe_per_policy.min().detach(),
             "max_efe": efe_per_policy.max().detach(),
             "best_policy_idx": efe_per_policy.argmin().item(),
-            "predicted_observations": predicted_obs.detach(),
+            "predicted_observations": predicted_obs.detach().to(dtype=observation_dtype),
             "efe_components": efe_components_history,
         }
 

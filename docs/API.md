@@ -11,12 +11,18 @@ and logger from `active_torchference.orchestrators`.
 | `BeliefState(config)` | Hold the Gaussian belief mean, log standard deviation, and prior. |
 | `VariationalFreeEnergy`, `ExpectedFreeEnergy` | Evaluate the objectives and their component diagnostics. |
 | `PolicyEvaluator` | Produce per-candidate and per-timestep scores through model rollouts. |
-| `ExperimentRunner(agent, environment, logger=...)` | Use `run_episode(max_steps=...)` for one episode or `run(num_episodes=..., max_steps_per_episode=...)` for a persisted experiment. |
+| `ExperimentRunner(agent, environment, logger=...)` | Use `run_episode(max_steps=...)` for an in-memory episode, or `run(...)` and `evaluate(...)` for persisted experiments. |
 | `Logger(output_manager=...)`, `OutputManager(...)` | Write and organize the run's artifacts. |
 
 See [architecture](ARCHITECTURE.md) for the agent/environment interaction
 and [belief and policy updates](BELIEF_AND_POLICY_UPDATES.md) for scoring
 shapes and the meaning of the diagnostic minimum.
+
+Agent observations and preferences are real, finite tensors of shape
+`(obs_dim,)`. A scalar tensor is also accepted when `obs_dim=1`. Perception
+and planning still optimize beliefs and actions inside `torch.no_grad()`
+by enabling gradients for the updates; `torch.inference_mode()` is not
+supported for those calls.
 
 ## Configuration
 
@@ -26,6 +32,9 @@ shapes and the meaning of the diagnostic minimum.
 strictly positive. Learning rates must be finite and nonnegative; EFE
 weights must be finite. `precision_prior` weights the Gaussian prior KL;
 it does not set a second absolute precision.
+
+`OscillatorEnvironment` requires finite `frequency` and `amplitude` and
+a finite, nonnegative `noise_std`.
 
 `to_dict()` returns a JSON-compatible snapshot of the configuration,
 with the device and dtype represented as strings. `from_dict()` accepts
@@ -70,22 +79,32 @@ runner = ExperimentRunner(
 result = runner.run(
     num_episodes=1, max_steps_per_episode=3, deterministic=True, verbose=False
 )
-print(output.experiment_dir, result["episodes"][0]["steps"])
+experiment_dir = runner.logger.output_manager.experiment_dir
+print(experiment_dir, result["episodes"][0]["steps"])
 ```
 
-For repeated runs with the same descriptive label, use
-`OutputManager.new_run("trial", output_root=...)`. It reserves `trial`
-when available or a unique sibling when the name is already taken.
-
 `run()` returns `{"config": ..., "episodes": [...]}` and writes the
-[run artifacts](OUTPUT_STRUCTURE.md). `run_episode()` returns one episode
-dictionary with `steps`, `done`, `total_vfe`, `total_efe`, `avg_vfe`,
-`avg_efe`, `actions`, `beliefs`, `observations`, and
-`preferred_observations`. Each action and inferred belief corresponds to
-the **pre-step** input; `preferred_observations` logs the goal used for
-that action. The returned `observations` are **post-step**, with no
-initial reset observation. This differs from the observations in
-`agent.get_history()`, which are the inputs to `agent.step()`.
+[run artifacts](OUTPUT_STRUCTURE.md). `evaluate()` persists the same
+results with deterministic action selection and only a final checkpoint.
+When reusing the runner, each subsequent `run()` or `evaluate()` writes to
+a fresh directory. Read `runner.logger.output_manager.experiment_dir`
+after each call; the original `OutputManager` may still point to an
+earlier run.
+
+`run_episode()` runs in memory without writing artifacts. It returns one
+episode dictionary with `steps`, `done`, `total_vfe`, `total_efe`, `avg_vfe`,
+`avg_efe`, `actions`, `beliefs`, `observations`, and `preferred_observations`.
+Each action and inferred belief corresponds to the **pre-step** input;
+`preferred_observations` logs the goal used for that action. The returned
+`observations` are **post-step**, with no initial reset observation. This
+differs from the observations in `agent.get_history()`, which are the
+inputs to `agent.step()`.
+
+Step callbacks receive `(step, agent_info, env_info)`; episode callbacks
+receive `(episode, episode_data)` during `run()` and `evaluate()`.
+Each callback gets its own snapshot of the data. Changing that data does
+not affect other callbacks, what is logged or returned, or when the
+episode ends.
 
 ## Restoring an agent
 
@@ -98,7 +117,7 @@ import torch
 from active_torchference import ActiveInferenceAgent, Config
 
 checkpoint = torch.load(
-    output.experiment_dir / "checkpoints" / "final_checkpoint.pt",
+    experiment_dir / "checkpoints" / "final_checkpoint.pt",
     map_location="cpu",
     weights_only=True,
 )
@@ -107,10 +126,11 @@ agent.load_state(checkpoint)
 ```
 
 `agent.save_state()` returns a dictionary containing the config, model
-weights, posterior, priors, and policy state. `agent.load_state()` also
-accepts legacy state dictionaries without model weights, leaving the
-receiving agent's weights unchanged. A legacy config without
-`num_belief_iterations` uses the current constructor default. Checkpoints
-restore agent state, not the simulator state or the RNG position;
-use the original configuration and runner options to replay from the
-start of a run.
+weights, posterior, priors, and policy state. `agent.load_state()`
+validates the checkpoint before changing the agent. A failed load leaves
+the agent unchanged; a successful load clears stale step history. Legacy
+state dictionaries without model weights leave the receiving agent's
+weights unchanged, and a legacy config without `num_belief_iterations`
+uses the current constructor default. Checkpoints restore agent state,
+not the simulator state or the RNG position. Use [CLI replay](QUICKSTART.md#run-a-seeded-experiment)
+to rerun a saved CLI experiment from the start.

@@ -26,15 +26,15 @@ each demo has its own working directory with a `process.log` and new artifacts u
 if it times out, exits unsuccessfully, or produces missing or invalid artifacts, even
 if the other examples pass. The runner returns a nonzero exit code if any example fails.
 
-| `--example` | First-run directory under the example's `output/` | Additional artifacts |
-| --- | --- | --- |
-| `unified_output_example` | `unified_demo` | Navigation plots and three GIFs |
-| `simple_navigation` | `simple_navigation` | Navigation plots and three GIFs |
-| `gridworld_exploration` | `gridworld_exploration` | Navigation plots and position coverage metrics |
-| `custom_environment` | `oscillator_tracking` | Tracking error plot and metrics |
-| `epistemic_pragmatic_balance` | `epistemic_pragmatic_comparison` | `comparison_summary.png` and three complete weight-specific runs |
-| `complete_analysis_demo` | `complete_analysis` | Analysis plots, `analysis_report.html` with embedded plots, and a beliefs GIF |
-| `comprehensive_fixes_demo` | `comprehensive_fixes` | Navigation and analysis plots and three GIFs |
+| `--example` | First-run directory under the example's `output/` | Episode step cap | Additional artifacts |
+| --- | --- | --- | --- |
+| `unified_output_example` | `unified_demo` | 50 | Navigation plots and three GIFs |
+| `simple_navigation` | `simple_navigation` | 32 | Navigation plots and three GIFs |
+| `gridworld_exploration` | `gridworld_exploration` | 40 | Navigation plots and position coverage metrics |
+| `custom_environment` | `oscillator_tracking` | 128 | Tracking error plot and metrics |
+| `epistemic_pragmatic_balance` | `epistemic_pragmatic_comparison` | 24 per arm | `comparison_summary.png` and three complete weight-specific runs |
+| `complete_analysis_demo` | `complete_analysis` | 16 | Analysis plots, `analysis_report.html` with embedded plots, and a beliefs GIF |
+| `comprehensive_fixes_demo` | `comprehensive_fixes` | 12 | Navigation and analysis plots and three GIFs |
 
 To run a single script without the harness, use a command like
 `python examples/simple_navigation.py` from the repository root. A direct run
@@ -47,6 +47,17 @@ a fresh working directory.
 
 Each run (including each weight setting in the comparison) is expected to save
 `config/config.json`, `data/episode_*.json`, `logs/metrics.json`, and
-`checkpoints/final_checkpoint.pt`. Validation checks that the episode and metric
-series contain finite values and agree on the number of steps. The comparison
-also checks that all three expected subruns used their intended weights.
+`checkpoints/final_checkpoint.pt`. Navigation and grid episodes stop at the
+first recorded goal hit or the episode cap. Oscillator episodes always reach
+the cap without termination. Logged series must be finite and agree with the
+episodes. The final checkpoint must restore finite model data and match the last
+post-update belief mean and, in deterministic demos, the last executed action.
+
+The comparison arms must use their intended weights, seed 42, otherwise
+identical settings, a common starting position, and the goal `[2, 2]`.
+Oscillator tracking error must agree with distances replayed from the actions
+and moving goal, not the noisy observations. Grid coverage counts distinct
+post-action cells across episodes, with distances checked against the grid goal.
+The analysis report's step count, mean VFE, and mean weighted EFE must match the
+logs, and its candidate count must match the configuration. Its four distinct
+embedded PNGs must match the saved plots.
