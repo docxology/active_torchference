@@ -32,6 +32,14 @@ def _cpu_snapshot(value: Any) -> Any:
         return value.detach().to("cpu", copy=True)
     if isinstance(value, list):
         return [_cpu_snapshot(item) for item in value]
+    if isinstance(value, tuple):
+        items = tuple(_cpu_snapshot(item) for item in value)
+        record_type = type(value)
+        if record_type.__module__ == "torch.return_types":
+            return record_type(items)
+        if hasattr(record_type, "_fields"):
+            return record_type(*items)
+        return items
     if isinstance(value, dict):
         return {key: _cpu_snapshot(item) for key, item in value.items()}
     return value
@@ -358,6 +366,19 @@ class ActiveInferenceAgent:
         planning_info = plan(preferred_obs)
         action = self.act(deterministic=deterministic)
         info = {**perception_info, **planning_info, "action": action}
+        # Reserve posterior estimates and VFE diagnostics for perception.
+        for key in (
+            "belief_mean",
+            "belief_std",
+            "vfe",
+            "vfe_initial",
+            "vfe_final",
+            "vfe_history",
+            "vfe_likelihood",
+            "vfe_complexity",
+        ):
+            if key in planning_info and key in perception_info:
+                info[key] = perception_info[key]
         if isinstance(observation, torch.Tensor):
             observation = self._observation_vector(observation)
 
@@ -441,12 +462,17 @@ class ActiveInferenceAgent:
                     raise ValueError(f"checkpoint {field} is required")
                 target = getattr(owner, key)
                 restored = _checkpoint_tensor(values[key], target, field)
-                if key.endswith("log_std"):
-                    spread = (
-                        _tempered_action_std(restored, self.config.temperature).to(target.dtype)
-                        if key == "action_log_std"
-                        else restored.exp()
-                    )
+                if key == "action_log_std":
+                    # Validate in the sampler's working dtype. An underflowed
+                    # spread contributes no noise, even with finite parameters.
+                    spread = _tempered_action_std(restored, self.config.temperature)
+                    if not spread.isfinite().all().item():
+                        raise ValueError(
+                            f"checkpoint {field} must encode a finite tempered "
+                            f"action standard deviation in {spread.dtype}"
+                        )
+                elif key.endswith("log_std"):
+                    spread = restored.exp()
                     if not (spread.isfinite() & (spread > 0)).all().item():
                         raise ValueError(
                             f"checkpoint {field} must encode a finite positive "

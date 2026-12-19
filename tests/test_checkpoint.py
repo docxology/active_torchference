@@ -1,14 +1,21 @@
-"""Agent checkpoint compatibility and atomicity tests."""
+"""Agent checkpoint compatibility, atomicity, and file verification tests."""
 
 from copy import deepcopy
 import json
 from math import exp, sqrt
+from pathlib import Path
 
 import pytest
 import torch
 
+from active_torchference._artifacts import evidence_path
 from active_torchference.agent import ActiveInferenceAgent
+from active_torchference.cli import main
 from active_torchference.config import Config
+from active_torchference.environment import ContinuousEnvironment
+from active_torchference.orchestrators.logger import Logger
+from active_torchference.orchestrators.runner import ExperimentRunner
+from active_torchference.output_manager import OutputManager
 
 
 @pytest.fixture(autouse=True)
@@ -224,8 +231,14 @@ _TRANSITION_BIAS = ("models", "transition", "transition_net.0.bias")
         ),
         pytest.param(
             ("policy", "action_log_std"),
+            [float("-inf"), 0.0],
+            r"action_log_std.*finite values",
+            id="nonfinite-policy-log-spread",
+        ),
+        pytest.param(
+            ("policy", "action_log_std"),
             [1000.0, 0.0],
-            r"action_log_std.*finite positive",
+            r"action_log_std.*finite tempered action standard deviation",
             id="overflowed-policy-spread",
         ),
     ],
@@ -283,3 +296,150 @@ def test_checkpoint_restores_finite_tempered_action_scale(dtype, temperature, lo
     assert agent.policy_evaluator.action_log_std.item() == log_std
     assert torch.isfinite(actions).all()
     torch.testing.assert_close(actions, expected, rtol=max(torch.finfo(dtype).eps, 4e-6), atol=0)
+
+
+@pytest.mark.parametrize("temperature", [1e-20, 1e-100], ids=["half-underflow", "float-underflow"])
+def test_verify_and_sample_tiny_temperature_checkpoint(tmp_path, capsys, temperature):
+    settings = tmp_path / "input.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "seed": 19,
+                "device": "cpu",
+                "dtype": "float16",
+                "hidden_dim": 1,
+                "num_belief_iterations": 1,
+                "num_policy_iterations": 1,
+                "num_rollouts": 1,
+                "horizon": 1,
+                "learning_rate_policy": 0,
+                "temperature": temperature,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "--config",
+                str(settings),
+                "--environment",
+                "oscillator",
+                "--steps",
+                "1",
+                "--output-root",
+                str(tmp_path),
+                "--name",
+                "oscillator",
+            ]
+        )
+        == 0
+    )
+    streams = capsys.readouterr()
+    assert not streams.err
+    generated = json.loads(streams.out)
+    assert generated["environment"] == "oscillator" and generated["total_steps"] == 1
+    root = Path(generated["experiment_dir"])
+
+    rng_before = torch.get_rng_state()
+    assert main(["--verify", str(root)]) == 0
+    streams = capsys.readouterr()
+    assert not streams.err
+    assert json.loads(streams.out) == {**generated, "verified": True}
+    assert torch.equal(torch.get_rng_state(), rng_before)
+
+    state = torch.load(
+        root / "checkpoints/final_checkpoint.pt", map_location="cpu", weights_only=True
+    )
+    assert state["config"]["temperature"] == temperature
+    assert state["policy"]["action_log_std"] == [0.0] * state["config"]["action_dim"]
+    # A float32 recipient exposes the noise that can be lost when sampled
+    # actions are cast to float16, or lost in float32 itself at 1e-100.
+    for dtype in (torch.float16, torch.float32):
+        config = Config.from_dict({**state["config"], "dtype": dtype}, apply_seed=False)
+        agent = ActiveInferenceAgent(config)
+        rng_before = torch.get_rng_state()
+        agent.load_state(state)
+        assert torch.equal(torch.get_rng_state(), rng_before)
+        actions = agent.policy_evaluator.sample_actions(8)
+
+        generator = torch.Generator().set_state(rng_before)
+        noise = torch.randn(8, config.action_dim, dtype=dtype, generator=generator)
+        expected = torch.tensor(state["policy"]["action_mean"]) + noise.double() * sqrt(temperature)
+        torch.testing.assert_close(actions, expected.to(dtype), rtol=4e-6, atol=0)
+        assert torch.equal(torch.get_rng_state(), generator.get_state())
+
+
+@pytest.fixture
+def saved_experiment(tmp_path):
+    config = Config(
+        hidden_dim=1, num_belief_iterations=1, num_policy_iterations=1, num_rollouts=1, horizon=1
+    )
+    config.seed = torch.initial_seed()
+    output = OutputManager(output_root=tmp_path, experiment_name="run")
+    logger = Logger(output_manager=output)
+    logger.save_run_metadata(
+        {
+            "environment": "continuous",
+            "seed": config.seed,
+            "episodes": 1,
+            "max_steps_per_episode": 1,
+            "deterministic": True,
+        }
+    )
+    runner = ExperimentRunner(ActiveInferenceAgent(config), ContinuousEnvironment(config), logger)
+    runner.run(num_episodes=1, max_steps_per_episode=1, deterministic=True, verbose=False)
+    return output.experiment_dir
+
+
+@pytest.mark.parametrize(
+    ("replace", "reason"),
+    [
+        pytest.param(lambda bias: bias[:1], "must have shape", id="wrong-shape"),
+        pytest.param(torch.Tensor.double, "must have dtype", id="finite-castable-dtype"),
+        pytest.param(torch.Tensor.tolist, "must be a tensor", id="castable-list"),
+        pytest.param(torch.Tensor.to_sparse, "must be a dense, materialized tensor", id="sparse"),
+        pytest.param(
+            lambda bias: bias[:1].clone().expand_as(bias),
+            "must have materialized storage",
+            id="broadcast-storage",
+        ),
+    ],
+)
+def test_verify_rejects_malformed_saved_model_tensor(saved_experiment, replace, reason, capsys):
+    checkpoint = saved_experiment / "checkpoints/final_checkpoint.pt"
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    weights = state["models"]["transition"]
+    key = "transition_net.0.bias"
+    weights[key] = replace(weights[key])
+    torch.save(state, checkpoint)
+    rng_before = torch.get_rng_state()
+
+    with pytest.raises(SystemExit) as failure:
+        main(["--verify", str(saved_experiment)])
+    assert failure.value.code == 1
+    streams = capsys.readouterr()
+    assert not streams.out
+    diagnostic = f"could not restore checkpoint: checkpoint models.transition.{key} {reason}"
+    assert f"{checkpoint}: {diagnostic}" in streams.err
+    assert torch.equal(torch.get_rng_state(), rng_before)
+
+
+def test_evidence_distinguishes_lexical_root_from_artifact_traversal(
+    saved_experiment, monkeypatch, capsys
+):
+    caller = saved_experiment.parent / "caller"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    root = Path("..") / saved_experiment.name
+
+    assert main(["--verify", str(root)]) == 0
+    streams = capsys.readouterr()
+    assert not streams.err
+    summary = json.loads(streams.out)
+    assert summary["verified"] is True
+    assert saved_experiment.samefile(summary["experiment_dir"])
+
+    artifact = root / "data" / ".." / "checkpoints" / "final_checkpoint.pt"
+    with pytest.raises(ValueError, match=r"evidence path cannot contain '\.\.'"):
+        evidence_path(root, artifact)

@@ -1,5 +1,6 @@
 """Experiment runner for Active Inference."""
 
+from collections import deque
 from copy import deepcopy
 from numbers import Integral
 from types import FunctionType, ModuleType
@@ -38,6 +39,10 @@ def _callback_snapshot(payload: Any) -> Any:
         elif isinstance(value, (list, tuple, set, frozenset)):
             pending.extend(value)
         elif not isinstance(value, (type, FunctionType, ModuleType)):
+            if isinstance(value, deque):
+                pending.extend(value)
+                if type(value) is deque:
+                    continue
             # Read default instance state, including slots, without invoking custom hooks.
             state = object.__getstate__(value)
             if isinstance(state, tuple):
@@ -201,44 +206,39 @@ class ExperimentRunner:
         _validate_positive_integer(save_every, "save_every")
 
         results = {"episodes": [], "config": self.config.to_dict()}
-        self.logger._start_run()
-        self.logger.save_config(results["config"])
+        with self.logger._run_scope():
+            self.logger.save_config(results["config"])
 
-        episode_iterator = range(num_episodes)
-        if verbose:
-            episode_iterator = tqdm(episode_iterator, desc="Episodes")
-
-        for episode in episode_iterator:
-            # Run episode
-            episode_data = self.run_episode(
-                max_steps=max_steps_per_episode, deterministic=deterministic, render=render
-            )
-
-            results["episodes"].append(episode_data)
-
-            # Log episode
-            self.logger.log_episode(episode, episode_data)
-
-            for callback in self.episode_callbacks:
-                callback(episode, _callback_snapshot(episode_data))
-
-            # Save checkpoint
-            if (episode + 1) % save_every == 0:
-                self.logger.save_agent_state(self.agent, checkpoint_name=f"episode_{episode+1}")
-
-            # Update progress bar
+            episode_iterator = range(num_episodes)
             if verbose:
-                episode_iterator.set_postfix(
-                    {
-                        "steps": episode_data["steps"],
-                        "vfe": f"{episode_data['avg_vfe']:.3f}",
-                        "efe": f"{episode_data['avg_efe']:.3f}",
-                    }
-                )
+                episode_iterator = tqdm(episode_iterator, desc="Episodes")
 
-        # Save final state and metrics
-        self.logger.save_agent_state(self.agent, checkpoint_name="final")
-        self.logger._finish_run()
+            for episode in episode_iterator:
+                episode_data = self.run_episode(
+                    max_steps=max_steps_per_episode, deterministic=deterministic, render=render
+                )
+                results["episodes"].append(episode_data)
+                self.logger.log_episode(episode, episode_data)
+
+                for callback in self.episode_callbacks:
+                    callback(episode, _callback_snapshot(episode_data))
+
+                if (episode + 1) % save_every == 0:
+                    self.logger.save_agent_state(
+                        self.agent, checkpoint_name=f"episode_{episode + 1}"
+                    )
+
+                if verbose:
+                    episode_iterator.set_postfix(
+                        {
+                            "steps": episode_data["steps"],
+                            "vfe": f"{episode_data['avg_vfe']:.3f}",
+                            "efe": f"{episode_data['avg_efe']:.3f}",
+                        }
+                    )
+
+            self.logger.save_agent_state(self.agent, checkpoint_name="final")
+            self.logger.save_metrics()
 
         # Print summary
         if verbose:

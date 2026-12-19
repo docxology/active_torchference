@@ -126,6 +126,7 @@ def test_config_and_episode_are_native_json(logger):
 )
 def test_failed_json_serialization_preserves_artifacts(logger, bad_value, error, message):
     logger.save_config({"quality": 0.5})
+    logger.save_run_metadata({"quality": 0.5})
     logger.log_custom("quality", 0.5)
     logger.save_metrics()
     logger.log_episode(0, {"quality": 0.5})
@@ -139,6 +140,10 @@ def test_failed_json_serialization_preserves_artifacts(logger, bad_value, error,
             lambda: logger.save_config({"quality": bad_value}),
         ),
         (manager.get_path("logs", "metrics.json"), logger.save_metrics),
+        (
+            manager.get_path("metadata", "run.json"),
+            lambda: logger.save_run_metadata({"quality": bad_value}),
+        ),
         (
             manager.get_path("data", "episode_0000.json"),
             lambda: logger.log_episode(0, {"quality": bad_value}),
