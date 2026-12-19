@@ -1,7 +1,9 @@
 """Logging system for Active Inference experiments."""
 
 import json
+from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import Enum, auto
 from math import isfinite
 from numbers import Integral, Real
 from pathlib import Path
@@ -78,6 +80,15 @@ def _custom_metric_value(value: Any, key: str) -> Any:
     raise ValueError(f"Custom metric {key!r} must contain only finite real values")
 
 
+class _OutputState(Enum):
+    AVAILABLE = auto()
+    RUNNING = auto()
+    RUN_ENDED = auto()
+    STANDALONE_PENDING = auto()
+    STANDALONE = auto()
+    STANDALONE_METADATA = auto()
+
+
 class Logger:
     """
     Logs experiment data, metrics, and agent states.
@@ -102,8 +113,8 @@ class Logger:
         if output_manager is None:
             output_manager = OutputManager(log_dir or "./output", experiment_name)
         self._run_name = output_manager.experiment_name
-        self._started_run = False
         self._set_output_manager(output_manager)
+        self._output_state = _OutputState.AVAILABLE
         self._reset_metrics()
 
     def _set_output_manager(self, output_manager: OutputManager) -> None:
@@ -114,15 +125,25 @@ class Logger:
         self.data_dir = output_manager.data_dir
         self.config_dir = output_manager.config_dir
 
+    def _rotate_output(self) -> None:
+        output = self.output_manager
+        self._set_output_manager(output.new_run(self._run_name, output_root=output.output_root))
+
+    def _output_path(self, category: str, filename: str) -> Path:
+        if self._output_state is _OutputState.STANDALONE_PENDING:
+            _validate_basename(filename, "Output filename")
+            self._rotate_output()
+            self._output_state = _OutputState.STANDALONE
+        return self.output_manager.get_path(category, filename)
+
     def _reset_metrics(self) -> None:
         self.metrics = {"timesteps": [], "vfe": [], "efe": [], "distance_to_goal": [], "custom": {}}
         self.episode_count = 0
-        self._finished_run = False
 
-    def _start_run(self) -> None:
+    def _has_run_artifacts(self) -> bool:
         output = self.output_manager
-        # Callers may write metadata while preparing an otherwise fresh run.
-        if self._started_run or any(
+        # Metadata alone may have been written in preparation for the first run.
+        return any(
             any(directory.iterdir())
             for directory in (
                 output.config_dir,
@@ -132,18 +153,38 @@ class Logger:
                 output.visualizations_dir,
                 output.animations_dir,
             )
+        )
+
+    @contextmanager
+    def _run_scope(self) -> Iterator[None]:
+        if (
+            self._output_state
+            in (
+                _OutputState.RUN_ENDED,
+                _OutputState.STANDALONE_PENDING,
+                _OutputState.STANDALONE_METADATA,
+            )
+            or self._has_run_artifacts()
         ):
-            self._set_output_manager(output.new_run(self._run_name, output_root=output.output_root))
-        self._started_run = True
+            self._rotate_output()
         self._reset_metrics()
+        self._output_state = _OutputState.RUNNING
+        try:
+            yield
+        finally:
+            # Direct saves can still update this run until another run or episode starts.
+            self._output_state = _OutputState.RUN_ENDED
 
     def _start_episode(self) -> None:
-        if self._finished_run:
+        if self._output_state is _OutputState.RUN_ENDED:
             self._reset_metrics()
-
-    def _finish_run(self) -> None:
-        self.save_metrics()
-        self._finished_run = True
+            self._output_state = _OutputState.STANDALONE_PENDING
+        elif self._output_state is _OutputState.AVAILABLE:
+            self._output_state = (
+                _OutputState.STANDALONE_PENDING
+                if self._has_run_artifacts()
+                else _OutputState.STANDALONE
+            )
 
     def log_step(self, timestep: int, agent_info: Dict[str, Any], env_info: Dict[str, Any]):
         """
@@ -177,7 +218,7 @@ class Logger:
             episode_num: Episode number.
             episode_data: Episode summary data.
         """
-        path = self.output_manager.get_path("data", f"episode_{episode_num:04d}.json")
+        path = self._output_path("data", f"episode_{episode_num:04d}.json")
         self._write_json(path, episode_data)
         self.episode_count += 1
 
@@ -204,7 +245,7 @@ class Logger:
             checkpoint_name: Basename for <checkpoint_name>_checkpoint.pt.
         """
         name = _validate_basename(checkpoint_name, "Checkpoint name")
-        path = self.output_manager.get_path("checkpoints", f"{name}_checkpoint.pt")
+        path = self._output_path("checkpoints", f"{name}_checkpoint.pt")
         state = agent.save_state()
         with _atomic_output(path, binary=True) as output:
             torch.save(state, output)
@@ -216,7 +257,7 @@ class Logger:
         Args:
             filename: Output filename.
         """
-        path = self.output_manager.get_path("logs", filename)
+        path = self._output_path("logs", filename)
         self._write_json(path, self.metrics)
 
     def save_config(self, config: Any):
@@ -226,8 +267,15 @@ class Logger:
         Args:
             config: Configuration object.
         """
-        path = self.output_manager.get_path("config", "config.json")
+        path = self._output_path("config", "config.json")
         self._write_json(path, config.to_dict() if hasattr(config, "to_dict") else config)
+
+    def save_run_metadata(self, options: dict) -> None:
+        """Save run options to metadata/run.json."""
+        path = self._output_path("metadata", "run.json")
+        self._write_json(path, options)
+        if self._output_state is _OutputState.STANDALONE:
+            self._output_state = _OutputState.STANDALONE_METADATA
 
     def _write_json(self, path: Path, value: Any):
         with _atomic_output(path) as output:

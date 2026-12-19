@@ -13,6 +13,7 @@ from active_torchference.cli import main
 
 _CONFIG_JSON = "config/config.json"
 _RUN_JSON = "metadata/run.json"
+_FINAL_CHECKPOINT = "checkpoints/final_checkpoint.pt"
 _DEEP_ARRAY = "[" * 2000 + "0" + "]" * 2000
 
 
@@ -22,23 +23,27 @@ def _read_json(path):
 
 def _snapshot_tree(root):
     return {
-        path.relative_to(root): None if path.is_dir() else path.read_bytes()
+        path.relative_to(root): (
+            path.readlink() if path.is_symlink() else None if path.is_dir() else path.read_bytes()
+        )
         for path in root.rglob("*")
     }
 
 
-def _assert_parser_error(args, capsys, error):
+def _assert_parser_error(args, capsys, error, *, status=2, path=None):
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(101)
         rng_state = torch.random.get_rng_state()
         with pytest.raises(SystemExit) as exc:
             main(args)
 
-        assert exc.value.code == 2
+        assert exc.value.code == status
         assert torch.equal(torch.random.get_rng_state(), rng_state)
     streams = capsys.readouterr()
     assert not streams.out
     assert error in streams.err
+    if path is not None:
+        assert str(path) in streams.err
     assert "Traceback" not in streams.err
 
 
@@ -101,6 +106,17 @@ def test_cli_writes_one_step_experiment(tmp_path, capsys, config_path, environme
         assert summary[f"{metric}_mean"] == pytest.approx(logs[metric][0])
     checkpoint = torch.load(experiment / "checkpoints/final_checkpoint.pt", weights_only=True)
     assert checkpoint["config"]["seed"] == replay["seed"]
+
+
+def test_cli_uses_implicit_output_root(tmp_path, monkeypatch, capsys, config_path):
+    monkeypatch.chdir(tmp_path)
+    with torch.random.fork_rng(devices=[]):
+        assert main(["--config", str(config_path), "--steps", "1", "--name", "trial"]) == 0
+
+    streams = capsys.readouterr()
+    assert not streams.err
+    assert Path(json.loads(streams.out)["experiment_dir"]) == Path("output/trial")
+    assert (tmp_path / "output/trial" / _RUN_JSON).is_file()
 
 
 def test_cli_seed_override_replays_config_seed(tmp_path, capsys, config_path):
@@ -237,6 +253,166 @@ def replay_source(tmp_path, capsys, config_path):
     return tmp_path / "source"
 
 
+@pytest.fixture
+def verify_source(replay_source, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return replay_source
+
+
+def _assert_verify_error(source, capsys, path, error="invalid run evidence"):
+    root = source.parent
+    before = _snapshot_tree(root)
+    _assert_parser_error(["--verify", str(source)], capsys, error, status=1, path=path)
+    assert _snapshot_tree(root) == before
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ("--environment=continuous",),
+        ("--episodes", "1"),
+        ("--steps", "10"),
+        ("--seed", "19"),
+        ("--deterministic",),
+        ("--config", "config.json"),
+        ("--replay", "source"),
+        ("--output-root", "output"),
+        ("--name", "trial"),
+    ],
+)
+def test_cli_verify_rejects_every_other_option(tmp_path, monkeypatch, capsys, option):
+    monkeypatch.chdir(tmp_path)
+    flag = option[0].split("=")[0]
+    _assert_parser_error(
+        ["--verify", "source", *option], capsys, f"--verify cannot be combined with {flag}"
+    )
+    assert not any(tmp_path.iterdir())
+
+
+def test_cli_verify_allows_help_without_opening_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main(["--verify", "missing-run", "--help"])
+
+    assert exc.value.code == 0
+    streams = capsys.readouterr()
+    assert "--verify RUN_DIR" in streams.out
+    assert not streams.err
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("aliased_parent", [False, True], ids=["sibling", "aliased-parent"])
+def test_cli_verifies_from_sibling_without_output_or_rng_effects(
+    replay_source, monkeypatch, capsys, aliased_parent
+):
+    source = replay_source
+    sibling = source.with_name("sibling")
+    sibling.mkdir()
+    monkeypatch.chdir(sibling)
+    argument = Path("..") / source.name
+    if aliased_parent:
+        alias = sibling / "parent-alias"
+        alias.symlink_to("..", target_is_directory=True)
+        argument = alias.relative_to(sibling) / source.name
+    metrics = _read_json(source / "logs/metrics.json")
+    before = _snapshot_tree(source.parent)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(101)
+        rng_state = torch.random.get_rng_state()
+        assert main(["--verify", str(argument)]) == 0
+        assert torch.equal(torch.random.get_rng_state(), rng_state)
+
+    assert Path.cwd().samefile(sibling)
+    streams = capsys.readouterr()
+    assert not streams.err
+    summary = json.loads(streams.out)
+    assert Path(summary.pop("experiment_dir")).samefile(source)
+    assert summary == {
+        "environment": "continuous",
+        "episodes": 1,
+        "total_steps": 1,
+        "seed": 19,
+        "vfe_mean": metrics["vfe"][0],
+        "efe_mean": metrics["efe"][0],
+        "verified": True,
+    }
+    assert _snapshot_tree(source.parent) == before
+
+
+@pytest.mark.parametrize(
+    ("artifact", "contents", "error"),
+    [
+        (_RUN_JSON, None, "invalid run evidence"),
+        (_RUN_JSON, "[]", "expected a JSON object"),
+        (_RUN_JSON, '{"seed": 19, "seed": 19}', "duplicate JSON key"),
+        (_CONFIG_JSON, "{", "invalid run evidence"),
+        (_CONFIG_JSON, '{"temperature": 1e10000}', "non-finite JSON number"),
+    ],
+)
+def test_cli_verify_rejects_unreadable_envelope(verify_source, capsys, artifact, contents, error):
+    path = verify_source / artifact
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents, encoding="utf-8")
+
+    _assert_verify_error(verify_source, capsys, path, error)
+
+
+@pytest.mark.parametrize(
+    ("artifact", "change", "error"),
+    [
+        (_RUN_JSON, {"episodes": True}, "episodes must be of type int"),
+        (_CONFIG_JSON, {"seed": 23}, "seed does not match run metadata"),
+        (_CONFIG_JSON, {"hidden_dim": 2**63}, "signed int64 tensor dimension limit"),
+        (_CONFIG_JSON, {"device": "vulkan"}, "unsupported device type 'vulkan'"),
+    ],
+)
+def test_cli_verify_rejects_invalid_envelope(verify_source, capsys, artifact, change, error):
+    path = verify_source / artifact
+    path.write_text(json.dumps({**_read_json(path), **change}), encoding="utf-8")
+
+    _assert_verify_error(verify_source, capsys, path, error)
+
+
+def test_cli_verify_rejects_grid_config_with_one_action(verify_source, capsys):
+    config_path = verify_source / _CONFIG_JSON
+    config = {**_read_json(config_path), "action_dim": 1}
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    metadata_path = verify_source / _RUN_JSON
+    options = {**_read_json(metadata_path), "environment": "grid"}
+    metadata_path.write_text(json.dumps(options), encoding="utf-8")
+
+    _assert_verify_error(verify_source, capsys, config_path, "requires action_dim >= 2")
+
+
+def test_cli_verify_rejects_symlinked_envelope(verify_source, capsys):
+    path = verify_source / _RUN_JSON
+    target = path.rename(verify_source.parent / "external.json")
+    path.symlink_to(target)
+
+    _assert_verify_error(verify_source, capsys, path, "symlink")
+    assert path.is_symlink()
+
+
+def test_cli_verify_rejects_link_used_as_run_root(verify_source, capsys):
+    link = verify_source.parent.resolve() / "linked-run"
+    link.symlink_to(verify_source.name, target_is_directory=True)
+
+    _assert_verify_error(link, capsys, link, "symlink")
+
+
+def test_cli_verify_rejects_wrong_checkpoint_parameter_shape(verify_source, capsys):
+    path = verify_source / _FINAL_CHECKPOINT
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    model = checkpoint["models"]["generative"]
+    model[next(iter(model))] = torch.tensor(0.0)
+    torch.save(checkpoint, path)
+
+    _assert_verify_error(verify_source, capsys, path)
+
+
 def _assert_replay_error(source, root, capsys, error, *options):
     _assert_parser_error(
         ["--replay", str(source), "--output-root", str(root), *options], capsys, error
@@ -285,8 +461,8 @@ def test_cli_replay_rejects_explicit_manual_options(tmp_path, capsys, replay_sou
         (_CONFIG_JSON, {"seed": 19.0}, "seed must be an integer"),
         (_CONFIG_JSON, {"action_dim": True}, "action_dim must be a positive integer"),
         (_CONFIG_JSON, {"temperature": math.nan}, "non-finite JSON number"),
-        (_CONFIG_JSON, {"unexpected": 1}, "unexpected fields"),
-        (_CONFIG_JSON, "hidden_dim", "missing fields"),
+        (_CONFIG_JSON, {"unexpected": 1}, "unexpected configuration fields: unexpected"),
+        (_CONFIG_JSON, "hidden_dim", "missing configuration fields: hidden_dim"),
     ],
 )
 def test_cli_rejects_invalid_replay_settings(
@@ -325,19 +501,22 @@ def test_cli_rejects_unreadable_replay_files(
     _assert_replay_error(replay_source, tmp_path / "replays", capsys, error)
 
 
-def test_cli_rejects_deeply_nested_replay_config(tmp_path, capsys, replay_source):
+@pytest.mark.parametrize(("flag", "status"), [("--replay", 2), ("--verify", 1)])
+def test_cli_rejects_deeply_nested_saved_config(replay_source, monkeypatch, capsys, flag, status):
+    root = replay_source.parent
+    monkeypatch.chdir(root)
     path = replay_source / _CONFIG_JSON
     settings = _read_json(path)
     settings["extra"] = {"nested": "@NESTED_ARRAY@"}
     path.write_text(
         json.dumps(settings).replace('"@NESTED_ARRAY@"', _DEEP_ARRAY, 1), encoding="utf-8"
     )
-    before = _snapshot_tree(replay_source)
+    before = _snapshot_tree(root)
 
-    _assert_replay_error(
-        replay_source, tmp_path / "replays", capsys, "maximum recursion depth exceeded"
+    _assert_parser_error(
+        [flag, str(replay_source)], capsys, f"{path}: JSON nesting is too deep", status=status
     )
-    assert _snapshot_tree(replay_source) == before
+    assert _snapshot_tree(root) == before
 
 
 @pytest.mark.parametrize("field", ["hidden_dim", "action_dim", "obs_dim", "num_rollouts"])
@@ -396,7 +575,9 @@ def test_cli_replay_refuses_destination_under_source(capsys, replay_source, loca
         ('{"temperature": 1e309}', "non-finite JSON number"),
         ('{"extra": {"tag": 1, "tag": 2}}', "duplicate JSON key"),
         pytest.param(
-            '{"extra": {"nested":' + _DEEP_ARRAY + "}}", "recursion", id="deeply-nested-array"
+            '{"extra": {"nested":' + _DEEP_ARRAY + "}}",
+            "JSON nesting is too deep",
+            id="deeply-nested-array",
         ),
         ('{"device": "invalid-device"}', "invalid configuration"),
         ('{"device": "meta"}', "device 'meta' cannot run inference"),
@@ -413,6 +594,7 @@ def test_cli_rejects_invalid_config_without_output(tmp_path, capsys, contents, e
         ["--environment", "grid", "--config", str(config_path), "--output-root", str(output_root)],
         capsys,
         error,
+        path=config_path,
     )
     assert not output_root.exists()
 

@@ -143,21 +143,20 @@ check-wheel:
 	python="$$scratch/venv/bin/python"; \
 	"$(UV)" pip install --torch-backend cpu --python "$$python" "$$1[dev]"; \
 	( cd "$$scratch"; \
-		"$$scratch/venv/bin/active-torchference" \
-			--environment oscillator --episodes 1 --steps 3 --seed 42 --deterministic \
-			--output-root "$$scratch/runs" --name wheel-smoke > summary.json; \
-		original=$$("$$python" -I -c 'import json; from pathlib import Path; \
-		    summary = json.loads(Path("summary.json").read_text()); \
-		    assert (summary["episodes"], summary["total_steps"]) == (1, 3), summary; \
-		    assert Path(summary["experiment_dir"], "checkpoints", "final_checkpoint.pt").is_file(), summary; \
-		    print(summary["experiment_dir"])'); \
+		cli="$$scratch/venv/bin/active-torchference"; \
+		original="$$scratch/runs/wheel-smoke"; \
 		replay="$$scratch/replays/wheel-replay"; \
-		"$$scratch/venv/bin/active-torchference" \
-			--replay "$$original" --output-root "$$scratch/replays" --name wheel-replay > replay-summary.json; \
+		"$$cli" --environment oscillator --episodes 1 --steps 3 --seed 42 --deterministic \
+			--output-root "$$scratch/runs" --name wheel-smoke > summary.json; \
+		"$$cli" --verify "$$original" > verified.json; \
+		"$$cli" --replay "$$original" --output-root "$$scratch/replays" --name wheel-replay > replay-summary.json; \
 		"$$python" -I -c 'import json, sys; from pathlib import Path; \
-		    summary = json.loads(Path("replay-summary.json").read_text()); \
-		    assert Path(summary["experiment_dir"]).samefile(sys.argv[1]), summary; \
-		    assert (summary["episodes"], summary["total_steps"]) == (1, 3), summary' "$$replay"; \
+		    run, verified, replay = (json.loads(Path(name).read_text()) for name in ("summary.json", "verified.json", "replay-summary.json")); \
+		    assert (run["episodes"], run["total_steps"], run["seed"]) == (1, 3, 42), run; \
+		    assert Path(run.pop("experiment_dir")).samefile(sys.argv[1]), run; \
+		    assert Path(verified.pop("experiment_dir")).samefile(sys.argv[1]), verified; \
+		    assert Path(replay.pop("experiment_dir")).samefile(sys.argv[2]), replay; \
+		    assert verified.pop("verified") is True and verified == run == replay, (run, verified, replay)' "$$original" "$$replay"; \
 		cmp "$$original/logs/metrics.json" "$$replay/logs/metrics.json"; \
 		cmp "$$original/data/episode_0000.json" "$$replay/data/episode_0000.json" ); \
 	( cd "$$scratch/checks"; \

@@ -24,6 +24,15 @@ and planning still optimize beliefs and actions inside `torch.no_grad()`
 by enabling gradients for the updates; `torch.inference_mode()` is not
 supported for those calls.
 
+In the `info` returned by `step()`, `belief_mean`, `belief_std`, and the
+VFE diagnostics (`vfe` and `vfe_*`) come from `perceive()`, even if a
+`plan()` override returns the same keys. `predicted_obs` reports the
+planner's prediction when supplied, and `info["action"]` is the action
+returned by `act()`. Step history snapshots tensors as independent,
+detached CPU copies, including tensors inside tuple diagnostics. Named
+tuple fields are preserved, including `.values` and `.indices` on
+PyTorch results such as `torch.max(..., dim=0)`.
+
 ## Configuration
 
 `Config` is a dataclass. Dimensions, belief and policy iteration counts,
@@ -100,6 +109,12 @@ Each action and inferred belief corresponds to the **pre-step** input;
 differs from the observations in `agent.get_history()`, which are the
 inputs to `agent.step()`.
 
+The first standalone `run_episode()` after a completed or aborted `run()`
+or `evaluate()` starts with fresh in-memory logger metrics. The episode
+does not create a directory. The first subsequent explicit logger save
+(for example, `runner.logger.save_metrics()`) uses a separate experiment
+directory and leaves the earlier run's artifacts unchanged.
+
 Step callbacks receive `(step, agent_info, env_info)`; episode callbacks
 receive `(episode, episode_data)` during `run()` and `evaluate()`.
 Each callback gets its own snapshot of the data. Changing that data does
@@ -134,3 +149,11 @@ weights unchanged, and a legacy config without `num_belief_iterations`
 uses the current constructor default. Checkpoints restore agent state,
 not the simulator state or the RNG position. Use [CLI replay](QUICKSTART.md#run-a-seeded-experiment)
 to rerun a saved CLI experiment from the start.
+
+Action sampling and checkpoint validation compute the temperature-scaled
+action spread in float32 for float16 and bfloat16 policies. At a very
+small positive temperature the spread can round to zero in working
+precision, leaving no sampling noise on that coordinate; even a nonzero
+spread can yield actions that round to the mean. Non-finite action
+spreads are rejected, and posterior belief and prior spreads must remain
+finite and strictly positive.

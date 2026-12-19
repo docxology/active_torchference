@@ -7,6 +7,7 @@ Verifies that Active Torchference is properly installed and ready to use.
 
 from importlib.metadata import version
 import shlex
+import subprocess
 import sys
 
 
@@ -28,7 +29,7 @@ def check_package_import():
     try:
         installed_version = version("active-torchference")
         import active_torchference
-    except ImportError as e:
+    except (ImportError, OSError) as e:
         print(f"❌ Cannot verify the package installation: {e}")
         return False
 
@@ -39,6 +40,8 @@ def check_package_import():
 def check_core_modules():
     """Check if core modules can be imported."""
     modules = [
+        "active_torchference._artifacts",
+        "active_torchference._verification",
         "active_torchference.agent",
         "active_torchference.beliefs",
         "active_torchference.cli",
@@ -59,7 +62,7 @@ def check_core_modules():
         try:
             __import__(module)
             print(f"✓ {module}")
-        except ImportError as e:
+        except (ImportError, OSError) as e:
             print(f"❌ {module}: {e}")
             all_ok = False
 
@@ -82,8 +85,8 @@ def check_dependencies():
             mod = __import__(module)
             version = getattr(mod, "__version__", "unknown")
             print(f"✓ {name}: {version}")
-        except ImportError:
-            print(f"❌ {name}: not installed")
+        except (ImportError, OSError) as e:
+            print(f"❌ {name}: {e}")
             all_ok = False
 
     return all_ok
@@ -166,4 +169,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.version_info >= (3, 11) and not (sys.flags.ignore_environment and sys.flags.safe_path):
+        # Exclude the checkout and PYTHONPATH without disabling user-site installs.
+        flags = ["-E", "-P"]
+        if sys.flags.no_user_site:
+            flags.append("-s")
+        sys.exit(subprocess.call([sys.executable, *flags, __file__, *sys.argv[1:]]))
     sys.exit(main())

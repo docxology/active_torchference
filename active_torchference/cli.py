@@ -2,17 +2,17 @@
 
 import argparse
 import json
-import math
-from collections.abc import Sequence, Set
-from dataclasses import fields
+from collections.abc import Sequence
 from os.path import samestat
 from pathlib import Path
 from secrets import randbits
 from stat import S_ISDIR
+from statistics import mean
 from typing import Any
 
 import torch
 
+from ._artifacts import _JSON_NESTING_ERROR, evidence_path, read_object, validate_config
 from .agent import ActiveInferenceAgent
 from .config import Config
 from .environment import ContinuousEnvironment, GridWorld, OscillatorEnvironment
@@ -25,8 +25,7 @@ _ENVIRONMENTS = {
     "grid": GridWorld,
     "oscillator": OscillatorEnvironment,
 }
-_CONFIG_FIELDS = {item.name for item in fields(Config) if item.init}
-_MAX_TENSOR_DIM = torch.iinfo(torch.int64).max
+_MAX_TENSOR_DIM = 2**63 - 1
 _RUN_OPTION_TYPES = {
     "environment": str,
     "episodes": int,
@@ -46,76 +45,70 @@ def _positive_int(value: str) -> int:
     return count
 
 
-def _finite_json_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"non-finite JSON number: {value}")
-    return number
-
-
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    values = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError(f"duplicate JSON key: {key!r}")
-        values[key] = value
-    return values
-
-
-def _read_json_object(path: Path) -> dict[str, Any]:
+def _load_config(path: Path | None, seed: int | None, environment: str) -> Config:
     try:
-        with path.open(encoding="utf-8") as stream:
-            values = json.load(
-                stream,
-                object_pairs_hook=_unique_json_object,
-                parse_float=_finite_json_float,
-                parse_constant=_finite_json_float,
-            )
-        if not isinstance(values, dict):
-            raise ValueError("expected a JSON object")
-    except (RecursionError, ValueError) as exc:
+        values = read_object(path) if path is not None else {}
+        if seed is not None:
+            values["seed"] = seed
+        elif values.get("seed") is None:
+            values["seed"] = randbits(63)
+        config = Config.from_dict(values, apply_seed=False)
+        _validate_run_config(config, environment)
+    except RecursionError as exc:
+        raise ValueError(f"{path}: {_JSON_NESTING_ERROR}") from exc
+    except (TypeError, ValueError) as exc:
+        if path is None:
+            raise
         raise ValueError(f"{path}: {exc}") from exc
-    return values
+    return config
 
 
-def _load_config(path: Path | None, seed: int | None) -> Config:
-    values = _read_json_object(path) if path is not None else {}
-    if seed is not None:
-        values["seed"] = seed
-    elif values.get("seed") is None:
-        values["seed"] = randbits(63)
-    return Config.from_dict(values, apply_seed=False)
+def _validate_run_config(config: Config, environment: str) -> None:
+    for field_name in ("hidden_dim", "action_dim", "obs_dim", "num_rollouts"):
+        if getattr(config, field_name) > _MAX_TENSOR_DIM:
+            raise ValueError(
+                f"{field_name} exceeds the signed int64 tensor dimension limit ({_MAX_TENSOR_DIM})"
+            )
+    if environment == "grid" and config.action_dim < 2:
+        raise ValueError("the grid environment requires action_dim >= 2")
+    if config.device.type not in ("cpu", "cuda", "mps", "xpu"):
+        raise ValueError(
+            f"unsupported device type {config.device.type!r}; expected cpu, cuda, mps, or xpu"
+        )
 
 
-def _require_fields(values: dict[str, Any], expected: Set[str], path: Path) -> None:
-    if values.keys() == expected:
-        return
-    if missing := expected - values.keys():
-        raise ValueError(f"{path}: missing fields: {sorted(missing)}")
-    raise ValueError(f"{path}: unexpected fields: {sorted(values.keys() - expected)}")
-
-
-def _load_replay(source: Path) -> tuple[Config, dict[str, Any]]:
+def _load_saved_settings(source: Path) -> tuple[Config, dict[str, Any]]:
     metadata_path = source / "metadata/run.json"
-    options = _read_json_object(metadata_path)
-    _require_fields(options, _RUN_OPTION_TYPES.keys(), metadata_path)
-    for key, expected_type in _RUN_OPTION_TYPES.items():
-        if type(options[key]) is not expected_type:
-            raise ValueError(f"{metadata_path}: {key} must be of type {expected_type.__name__}")
-    if options["environment"] not in _ENVIRONMENTS:
-        raise ValueError(f"{metadata_path}: unknown environment {options['environment']!r}")
-    for key in ("episodes", "max_steps_per_episode"):
-        if options[key] <= 0:
-            raise ValueError(f"{metadata_path}: {key} must be a positive integer")
+    try:
+        options = read_object(evidence_path(source, metadata_path))
+        if missing := _RUN_OPTION_TYPES.keys() - options.keys():
+            raise ValueError(f"missing fields: {sorted(missing)}")
+        if unexpected := options.keys() - _RUN_OPTION_TYPES.keys():
+            raise ValueError(f"unexpected fields: {sorted(unexpected)}")
+        for key, expected_type in _RUN_OPTION_TYPES.items():
+            if type(options[key]) is not expected_type:
+                raise ValueError(f"{key} must be of type {expected_type.__name__}")
+        if options["environment"] not in _ENVIRONMENTS:
+            raise ValueError(f"unknown environment {options['environment']!r}")
+        for key in ("episodes", "max_steps_per_episode"):
+            if options[key] <= 0:
+                raise ValueError(f"{key} must be a positive integer")
+    except ValueError as exc:
+        raise ValueError(f"{metadata_path}: {exc}") from exc
 
     config_path = source / "config/config.json"
-    values = _read_json_object(config_path)
-    _require_fields(values, _CONFIG_FIELDS, config_path)
-    if type(values["seed"]) is not int:
-        raise ValueError(f"{config_path}: seed must be an integer")
-    if values["seed"] != options["seed"]:
-        raise ValueError(f"{config_path}: seed does not match run metadata")
-    return Config.from_dict(values, apply_seed=False), options
+    try:
+        values = read_object(evidence_path(source, config_path))
+        if "seed" in values:
+            if type(values["seed"]) is not int:
+                raise ValueError("seed must be an integer")
+            if values["seed"] != options["seed"]:
+                raise ValueError("seed does not match run metadata")
+        config = validate_config(values)
+        _validate_run_config(config, options["environment"])
+    except ValueError as exc:
+        raise ValueError(f"{config_path}: {exc}") from exc
+    return config, options
 
 
 def _validate_destination(root: Path, name: str | None, source: Path | None) -> Path:
@@ -146,22 +139,18 @@ def _validate_destination(root: Path, name: str | None, source: Path | None) -> 
     return root
 
 
-def _validate_device(config: Config) -> None:
+def _validate_device_availability(config: Config) -> None:
     device = config.device
     if device.type == "cpu":
         return
     if device.type == "mps":
         available = torch.backends.mps.is_available() and device.index in (None, 0)
-    elif device.type in ("cuda", "xpu"):
+    else:
         backend = getattr(torch, device.type, None)
         available = (
             backend is not None
             and backend.is_available()
             and (device.index is None or device.index < backend.device_count())
-        )
-    else:
-        raise ValueError(
-            f"unsupported device type {device.type!r}; expected cpu, cuda, mps, or xpu"
         )
 
     if not available:
@@ -170,8 +159,37 @@ def _validate_device(config: Config) -> None:
         raise ValueError(f"device {device!s} does not support {config.dtype}")
 
 
+def _summarize(
+    experiment_dir: Path, options: dict[str, Any], metrics: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "experiment_dir": str(experiment_dir),
+        "environment": options["environment"],
+        "episodes": options["episodes"],
+        "total_steps": len(metrics["timesteps"]),
+        "seed": options["seed"],
+        "vfe_mean": mean(metrics["vfe"]),
+        "efe_mean": mean(metrics["efe"]),
+    }
+
+
+def _verify(parser: argparse.ArgumentParser, source: Path) -> int:
+    from ._verification import verify_run
+
+    try:
+        source = source.absolute()
+        config, options = _load_saved_settings(source)
+        metrics = verify_run(source, config, options)
+        summary = _summarize(source, options, metrics)
+        summary["verified"] = True
+        print(json.dumps(summary, allow_nan=False))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: error: invalid run evidence: {exc}\n")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run an experiment, write its artifacts, and print a JSON summary."""
+    """Run or verify an experiment and print a JSON summary."""
     parser = argparse.ArgumentParser(
         prog="active-torchference",
         description=__doc__,
@@ -192,11 +210,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="RUN_DIR",
         help="rerun using saved configuration and settings",
     )
-    parser.add_argument("--output-root", type=Path, default=Path("output"))
+    parser.add_argument(
+        "--verify",
+        type=Path,
+        metavar="RUN_DIR",
+        help="validate saved run evidence without rerunning the experiment",
+    )
+    parser.add_argument("--output-root", type=Path)
     parser.add_argument("--name", help="new experiment directory name")
     supplied = vars(parser.parse_args(argv))
+    verify = supplied.pop("verify", None)
+    if verify is not None:
+        if supplied:
+            overrides = ", ".join(f"--{option.replace('_', '-')}" for option in supplied)
+            parser.error(f"--verify cannot be combined with {overrides}")
+        return _verify(parser, verify)
+
     replay = supplied.pop("replay", None)
-    output_root = supplied.pop("output_root")
+    output_root = supplied.pop("output_root", Path("output"))
     name = supplied.pop("name", None)
     if replay is not None and supplied:
         overrides = ", ".join(f"--{option.replace('_', '-')}" for option in supplied)
@@ -206,25 +237,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if replay is not None:
             source = replay.resolve(strict=True)
-            config, run_options = _load_replay(source)
+            config, run_options = _load_saved_settings(source)
         else:
-            config = _load_config(supplied.get("config"), supplied.get("seed"))
+            environment_name = supplied.get("environment", "continuous")
+            config = _load_config(supplied.get("config"), supplied.get("seed"), environment_name)
             run_options = {
-                "environment": supplied.get("environment", "continuous"),
+                "environment": environment_name,
                 "episodes": supplied.get("episodes", 1),
                 "max_steps_per_episode": supplied.get("steps", 10),
                 "deterministic": supplied.get("deterministic", False),
                 "seed": config.seed,
             }
-        for field_name in ("hidden_dim", "action_dim", "obs_dim", "num_rollouts"):
-            if getattr(config, field_name) > _MAX_TENSOR_DIM:
-                raise ValueError(
-                    f"{field_name} exceeds the signed int64 tensor dimension limit ({_MAX_TENSOR_DIM})"
-                )
-        environment_name = run_options["environment"]
-        if environment_name == "grid" and config.action_dim < 2:
-            raise ValueError("the grid environment requires action_dim >= 2")
-        _validate_device(config)
+        _validate_device_availability(config)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         description = "replay settings" if replay is not None else "configuration"
         parser.error(f"invalid {description}: {exc}")
@@ -236,7 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         torch.manual_seed(run_options["seed"])
-        environment = _ENVIRONMENTS[environment_name](config)
+        environment = _ENVIRONMENTS[run_options["environment"]](config)
         agent = ActiveInferenceAgent(config)
     except (OSError, ValueError, FloatingPointError, OverflowError, RuntimeError) as exc:
         parser.exit(1, f"{parser.prog}: error: cannot initialize experiment: {exc}\n")
@@ -247,27 +271,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(f"cannot reserve experiment directory: {exc}")
 
     try:
-        output.get_path("metadata", "run.json").write_text(
-            json.dumps(run_options, indent=2) + "\n", encoding="utf-8"
-        )
-        runner = ExperimentRunner(agent, environment, logger=Logger(output_manager=output))
-        episodes = runner.run(
+        logger = Logger(output_manager=output)
+        logger.save_run_metadata(run_options)
+        runner = ExperimentRunner(agent, environment, logger=logger)
+        runner.run(
             num_episodes=run_options["episodes"],
             max_steps_per_episode=run_options["max_steps_per_episode"],
             deterministic=run_options["deterministic"],
             verbose=False,
-        )["episodes"]
-
-        total_steps = sum(episode["steps"] for episode in episodes)
-        summary = {
-            "experiment_dir": str(output.experiment_dir),
-            "environment": environment_name,
-            "episodes": len(episodes),
-            "total_steps": total_steps,
-            "seed": config.seed,
-            "vfe_mean": sum(episode["total_vfe"] for episode in episodes) / total_steps,
-            "efe_mean": sum(episode["total_efe"] for episode in episodes) / total_steps,
-        }
+        )
+        summary = _summarize(output.experiment_dir, run_options, logger.metrics)
         print(json.dumps(summary, allow_nan=False))
     except OSError as exc:
         parser.exit(1, f"{parser.prog}: error: cannot write experiment output: {exc}\n")

@@ -5,15 +5,16 @@ and the balance between epistemic and pragmatic policy costs.
 
 ## Run and validate
 
-From the repository root, install the package in the Python environment you plan to
-use (for example, `python -m pip install -e .`). Then run:
+After [installing the package](../docs/QUICKSTART.md#install), run the harness
+from the repository root:
 
 ```sh
 # Run all seven demos in a new directory under the current directory.
-python run_all_examples.py
+.venv/bin/python run_all_examples.py
 
-# Run only these two demos, saving results to a specific new directory.
-python run_all_examples.py --output-root /tmp/torchference-trial \
+# Or run just these two demos under a fresh scratch directory.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/torchference-demos.XXXXXX")
+.venv/bin/python run_all_examples.py --output-root "$scratch/trial" \
   --example custom_environment --example epistemic_pragmatic_balance
 ```
 
@@ -22,9 +23,11 @@ python run_all_examples.py --output-root /tmp/torchference-trial \
 `active-torchference-examples-*` directory in the current directory. Inside that root,
 each demo has its own working directory with a `process.log` and new artifacts under
 `output/`. The runner never validates against the repository's existing `output/` tree.
-`report.txt` and `report.json` summarize all selected demos. An example fails validation
-if it times out, exits unsuccessfully, or produces missing or invalid artifacts, even
-if the other examples pass. The runner returns a nonzero exit code if any example fails.
+`report.txt` and `report.json` summarize all selected demos. The harness marks a demo
+as failed if its subprocess exceeds a wall-clock timeout, exits unsuccessfully, or
+produces missing or invalid artifacts. The harness timeout is separate from the
+environment timeout and the episode step cap below. The runner exits nonzero if
+any selected demo fails.
 
 | `--example` | First-run directory under the example's `output/` | Episode step cap | Additional artifacts |
 | --- | --- | --- | --- |
@@ -37,7 +40,7 @@ if the other examples pass. The runner returns a nonzero exit code if any exampl
 | `comprehensive_fixes_demo` | `comprehensive_fixes` | 12 | Navigation and analysis plots and three GIFs |
 
 To run a single script without the harness, use a command like
-`python examples/simple_navigation.py` from the repository root. A direct run
+`.venv/bin/python examples/simple_navigation.py` from the repository root. A direct run
 writes to `output/` relative to the current working directory. If the name shown
 in the table is already taken, the script writes to a uniquely suffixed sibling
 instead, leaving the earlier artifacts untouched. The weight sweep reserves a new
@@ -45,19 +48,55 @@ comparison directory in the same way, then writes its plot and all three subruns
 inside it. The harness uses the unsuffixed names because it starts each demo in
 a fresh working directory.
 
-Each run (including each weight setting in the comparison) is expected to save
+## Verify a saved demo collection
+
+Keep `report.json` and the per-demo directories together. Move the collection
+from the scratch example above, then verify it without running the demos again:
+
+```sh
+mv "$scratch/trial" "$scratch/relocated-trial"
+.venv/bin/python run_all_examples.py --verify-root "$scratch/relocated-trial"
+```
+
+`--verify-root` cannot be combined with `--example` or `--output-root`. It
+checks the complete report for the demos that were selected, their child logs,
+and the actual artifact inventory and contents at the current location.
+Evidence must be readable, regular, single-link files, including any extra
+outputs listed in the report. It does not follow old producer paths or rewrite
+reports, logs, or artifacts. Exit
+status is `0` for valid evidence, `1` for validation failures, and `2` for
+invalid usage. This is distinct from `active-torchference --verify`, which
+expects a single CLI-produced run.
+
+Each result in newer reports has `relative_work_dir` and `relative_log` relative
+to the collection root. `work_dir` and `log` remain the original producer paths;
+`artifacts` paths are relative to the demo's working directory. Older reports
+without the relative fields use the canonical `<demo>/` and `<demo>/process.log`
+locations under the supplied root.
+
+Each run (including each weight setting in the comparison) must save
 `config/config.json`, `data/episode_*.json`, `logs/metrics.json`, and
-`checkpoints/final_checkpoint.pt`. Navigation and grid episodes stop at the
-first recorded goal hit or the episode cap. Oscillator episodes always reach
-the cap without termination. Logged series must be finite and agree with the
-episodes. The final checkpoint must restore finite model data and match the last
-post-update belief mean and, in deterministic demos, the last executed action.
+`checkpoints/final_checkpoint.pt`. These demos save only a final checkpoint:
+they run fewer than the 10 episodes needed for the first periodic checkpoint.
+The demo caps are below their native environment timeouts. Navigation and grid
+episodes stop at the first recorded goal hit or reach the runner cap with
+`done: false`; oscillator episodes reach the runner cap with `done: false`.
+Logged series must be finite and agree with the episodes. The final checkpoint
+must restore finite model data and match the last post-update belief mean and,
+in deterministic demos, the last executed action.
 
 The comparison arms must use their intended weights, seed 42, otherwise
 identical settings, a common starting position, and the goal `[2, 2]`.
-Oscillator tracking error must agree with distances replayed from the actions
+Each arm's distance to that goal must match the post-action observation at
+every step, within the precision of the saved dtype. Oscillator tracking error
+must agree with distances replayed from the actions
 and moving goal, not the noisy observations. Grid coverage counts distinct
 post-action cells across episodes, with distances checked against the grid goal.
 The analysis report's step count, mean VFE, and mean weighted EFE must match the
 logs, and its candidate count must match the configuration. Its four distinct
 embedded PNGs must match the saved plots.
+
+Checkpoint checks run on CPU; the original accelerator is not required. Verify
+only trusted PyTorch artifacts. A pass means the supplied report and artifacts
+are internally consistent, not that they came from a particular run or that a
+rerun will reproduce them.

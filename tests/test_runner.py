@@ -1,4 +1,5 @@
 import json
+from collections import deque
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -58,6 +59,13 @@ def test_refreshes_preference_for_each_agent_step(runner_factory):
     assert not torch.equal(*episode["preferred_observations"][:2])
 
 
+class _ObservationWindow(deque[torch.Tensor]):
+    __slots__ = ("total", "__dict__")
+
+    offset: torch.Tensor
+    total: torch.Tensor
+
+
 @dataclass(slots=True)
 class _OscillatorDiagnostics:
     observations: SimpleNamespace
@@ -81,7 +89,12 @@ class _BufferedOscillator(OscillatorEnvironment):
         info["observation"] = self.observation_buffer
         info["done"] = torch.tensor(info["done"])
         squared = observation.requires_grad_().square()
-        diagnostics = _OscillatorDiagnostics(SimpleNamespace(squared=squared, alias=squared), {})
+        recent = _ObservationWindow([squared + 1], maxlen=1)
+        recent.offset = squared + 2
+        recent.total = squared.sum() + 1
+        diagnostics = _OscillatorDiagnostics(
+            SimpleNamespace(squared=squared, alias=squared, recent=recent), {}
+        )
         diagnostics.totals[squared.sum()] = diagnostics
         info["diagnostics"] = diagnostics
         return self.observation_buffer, info
@@ -113,6 +126,13 @@ def test_history_is_independent_of_reused_buffers_and_step_callbacks(runner_fact
         assert not score.requires_grad
         diagnostics.observations.squared.fill_(99)
         score.fill_(99)
+        recent = diagnostics.observations.recent
+        assert isinstance(recent, _ObservationWindow)
+        for tensor in (recent[0], recent.offset, recent.total):
+            assert not tensor.requires_grad
+            tensor.fill_(99)
+        recent.append(torch.zeros_like(recent[0]))
+        assert len(recent) == 1
         env_info["done"] = not env_info["done"]
 
     def observe(step, agent_info, env_info):
@@ -124,6 +144,11 @@ def test_history_is_independent_of_reused_buffers_and_step_callbacks(runner_fact
         squared = expected["observations"][step].square()
         torch.testing.assert_close(diagnostics.observations.squared, squared)
         torch.testing.assert_close(next(iter(diagnostics.totals)), squared.sum())
+        recent = diagnostics.observations.recent
+        assert len(recent) == recent.maxlen == 1
+        torch.testing.assert_close(recent[0], squared + 1)
+        torch.testing.assert_close(recent.offset, squared + 2)
+        torch.testing.assert_close(recent.total, squared.sum() + 1)
 
     runner.add_step_callback(record_and_mutate)
     runner.add_step_callback(observe)
@@ -240,12 +265,37 @@ def _saved_files(directory):
     }
 
 
+def test_direct_postprocessing_updates_the_completed_run(runner_factory, tmp_path):
+    runner = runner_factory()
+    logger = runner.logger
+    results = runner.run(num_episodes=1, max_steps_per_episode=1, deterministic=True, verbose=False)
+    output = logger.output_manager
+
+    logger.log_custom("tracking_error", 0.25)
+    logger.save_metrics()
+    runner.config.seed = 43
+    logger.save_config(runner.config)
+    logger.save_agent_state(runner.agent)
+    logger.log_episode(0, {**results["episodes"][0], "reviewed": True})
+
+    assert set(tmp_path.iterdir()) == {output.experiment_dir}
+    assert json.loads((output.logs_dir / "metrics.json").read_bytes())["custom"] == {
+        "tracking_error": [0.25]
+    }
+    assert json.loads((output.config_dir / "config.json").read_bytes())["seed"] == 43
+    checkpoint = torch.load(output.checkpoints_dir / "final_checkpoint.pt", weights_only=True)
+    assert checkpoint["config"]["seed"] == 43
+    assert json.loads((output.data_dir / "episode_0000.json").read_bytes())["reviewed"] is True
+
+
 def test_repeated_runs_and_standalone_episodes_are_independent(runner_factory, tmp_path):
     runner = runner_factory()
     logger = runner.logger
     original = logger.output_manager
-    metadata = b'{"environment":"oscillator"}\n'
-    original.get_path("metadata", "run.json").write_bytes(metadata)
+    metadata = {"environment": "oscillator", "episodes": 2}
+    logger.save_run_metadata(metadata)
+    metadata_bytes = (original.metadata_dir / "run.json").read_bytes()
+    assert json.loads(metadata_bytes) == metadata
 
     def track_distance(step, agent_info, env_info):
         logger.log_custom("tracking_error", env_info["distance_to_goal"])
@@ -253,7 +303,7 @@ def test_repeated_runs_and_standalone_episodes_are_independent(runner_factory, t
     runner.add_step_callback(track_distance)
     runner.run_episode(max_steps=3, deterministic=True)
     assert logger.metrics["timesteps"] == [0, 1, 2]
-    assert _saved_files(original.experiment_dir) == {"metadata/run.json": metadata}
+    assert _saved_files(original.experiment_dir) == {"metadata/run.json": metadata_bytes}
 
     first = runner.run(
         num_episodes=2, max_steps_per_episode=2, deterministic=True, save_every=1, verbose=False
@@ -261,7 +311,7 @@ def test_repeated_runs_and_standalone_episodes_are_independent(runner_factory, t
     assert logger.output_manager.experiment_dir == original.experiment_dir
     first_files = _saved_files(original.experiment_dir)
     first_metrics = logger.metrics
-    assert first_files["metadata/run.json"] == metadata
+    assert first_files["metadata/run.json"] == metadata_bytes
     assert first_metrics["timesteps"] == [0, 1, 0, 1]
     assert first_metrics["custom"] == {"tracking_error": first_metrics["distance_to_goal"]}
     assert json.loads(first_files["logs/metrics.json"]) == first_metrics
@@ -316,6 +366,113 @@ def test_repeated_runs_and_standalone_episodes_are_independent(runner_factory, t
         ]
 
 
+@pytest.mark.parametrize(
+    ("first_artifact", "interrupted"),
+    [
+        pytest.param("logs/metrics.json", False, id="completed-metrics"),
+        pytest.param("logs/metrics.json", True, id="interrupted-metrics"),
+        pytest.param("config/config.json", False, id="config"),
+        pytest.param("data/episode_0000.json", True, id="episode"),
+        pytest.param("checkpoints/episode_1_checkpoint.pt", False, id="checkpoint"),
+        pytest.param("metadata/run.json", False, id="completed-metadata-only"),
+        pytest.param("metadata/run.json", True, id="interrupted-metadata-only"),
+    ],
+)
+def test_standalone_saves_are_isolated_after_a_run(
+    runner_factory, tmp_path, first_artifact, interrupted
+):
+    runner = runner_factory()
+    logger = runner.logger
+    previous_dir = logger.output_manager.experiment_dir
+    logger.save_run_metadata({"environment": "oscillator", "episodes": 2})
+    options = {
+        "num_episodes": 2,
+        "max_steps_per_episode": 2,
+        "deterministic": True,
+        "save_every": 1,
+        "verbose": False,
+    }
+    if interrupted:
+
+        def interrupt(index, episode):
+            if index == 1:
+                raise RuntimeError("episode callback interrupted run")
+
+        runner.add_episode_callback(interrupt)
+        with pytest.raises(RuntimeError, match="episode callback interrupted run"):
+            runner.run(**options)
+        runner.episode_callbacks.remove(interrupt)
+    else:
+        runner.run(**options)
+
+    previous_files = _saved_files(previous_dir)
+    assert "data/episode_0001.json" in previous_files
+    assert "checkpoints/episode_1_checkpoint.pt" in previous_files
+    assert ("logs/metrics.json" in previous_files) == (not interrupted)
+    assert logger.get_summary()["episodes"] == 2
+
+    standalone = runner.run_episode(max_steps=1, deterministic=True)
+    assert logger.metrics["timesteps"] == [0]
+    assert logger.get_summary()["episodes"] == 0
+    with pytest.raises(ValueError, match="Output filename"):
+        logger.save_metrics("../metrics.json")
+    assert set(tmp_path.iterdir()) == {previous_dir}
+    assert _saved_files(previous_dir) == previous_files
+
+    saves = {
+        "logs/metrics.json": logger.save_metrics,
+        "config/config.json": lambda: logger.save_config({"purpose": "standalone"}),
+        "data/episode_0000.json": lambda: logger.log_episode(0, standalone),
+        "checkpoints/episode_1_checkpoint.pt": lambda: logger.save_agent_state(
+            runner.agent, checkpoint_name="episode_1"
+        ),
+        "metadata/run.json": lambda: logger.save_run_metadata(
+            {"environment": "oscillator", "episodes": 1}
+        ),
+    }
+    saves[first_artifact]()
+    standalone_dir = logger.output_manager.experiment_dir
+    assert standalone_dir != previous_dir
+    assert _saved_files(standalone_dir).keys() == {first_artifact}
+
+    if first_artifact not in ("logs/metrics.json", "metadata/run.json"):
+        logger.save_metrics()
+    standalone_files = _saved_files(standalone_dir)
+    if first_artifact == "metadata/run.json":
+        assert json.loads(standalone_files["metadata/run.json"])["episodes"] == 1
+    else:
+        saved_metrics = json.loads(standalone_files["logs/metrics.json"])
+        assert saved_metrics["timesteps"] == [0]
+        assert saved_metrics["vfe"] == [standalone["total_vfe"]]
+        assert saved_metrics["efe"] == [standalone["total_efe"]]
+    assert _saved_files(previous_dir) == previous_files
+
+    runner.run(num_episodes=2, max_steps_per_episode=2, deterministic=True, verbose=False)
+    next_dir = logger.output_manager.experiment_dir
+    assert next_dir not in (previous_dir, standalone_dir)
+    assert set(tmp_path.iterdir()) == {previous_dir, standalone_dir, next_dir}
+    assert json.loads((logger.logs_dir / "metrics.json").read_bytes())["timesteps"] == [0, 1, 0, 1]
+    assert not (logger.output_manager.metadata_dir / "run.json").exists()
+    assert _saved_files(previous_dir) == previous_files
+    assert _saved_files(standalone_dir) == standalone_files
+
+
+def test_first_standalone_metadata_is_not_reused_by_persisted_run(runner_factory):
+    runner = runner_factory()
+    logger = runner.logger
+    runner.run_episode(max_steps=1, deterministic=True)
+    logger.save_run_metadata({"episodes": 1})
+    standalone = logger.output_manager
+
+    runner.run(num_episodes=2, max_steps_per_episode=1, deterministic=True, verbose=False)
+
+    persisted = logger.output_manager
+    assert persisted.experiment_dir != standalone.experiment_dir
+    assert json.loads((standalone.metadata_dir / "run.json").read_bytes()) == {"episodes": 1}
+    assert not (persisted.metadata_dir / "run.json").exists()
+    assert json.loads((persisted.logs_dir / "metrics.json").read_bytes())["timesteps"] == [0, 0]
+
+
 def test_first_persisted_run_preserves_an_existing_experiment(runner_factory):
     previous = runner_factory()
     previous.run(num_episodes=1, max_steps_per_episode=2, deterministic=True, verbose=False)
@@ -327,6 +484,24 @@ def test_first_persisted_run_preserves_an_existing_experiment(runner_factory):
 
     current = runner.logger.output_manager.experiment_dir
     assert current.parent == original.parent
+    assert current != original
+    assert _saved_files(original) == saved
+    assert json.loads((runner.logger.logs_dir / "metrics.json").read_bytes())["timesteps"] == [0]
+
+
+def test_first_standalone_save_preserves_an_existing_experiment(runner_factory, tmp_path):
+    previous = runner_factory()
+    previous.run(num_episodes=1, max_steps_per_episode=2, deterministic=True, verbose=False)
+    original = previous.logger.output_manager.experiment_dir
+    saved = _saved_files(original)
+
+    runner = runner_factory()
+    runner.run_episode(max_steps=1, deterministic=True)
+    assert set(tmp_path.iterdir()) == {original}
+
+    runner.logger.save_metrics()
+
+    current = runner.logger.output_manager.experiment_dir
     assert current != original
     assert _saved_files(original) == saved
     assert json.loads((runner.logger.logs_dir / "metrics.json").read_bytes())["timesteps"] == [0]

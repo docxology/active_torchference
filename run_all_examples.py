@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Run examples in isolated directories and validate their generated artifacts."""
+"""Run examples in isolated directories or verify an existing collection."""
 
 import argparse
 from base64 import b64decode
-from dataclasses import dataclass, fields
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from html.parser import HTMLParser
-from itertools import chain, islice
+from itertools import chain
 import json
 import math
 import os
 from pathlib import Path
-from pickle import UnpicklingError
+from stat import S_ISREG
 from struct import error as StructError
 import subprocess
 import sys
@@ -23,7 +24,17 @@ import numpy as np
 from PIL import Image, ImageSequence
 import torch
 
-from active_torchference import ActiveInferenceAgent, Config
+from active_torchference import Config
+from active_torchference._artifacts import (
+    Episode,
+    check_checkpoint,
+    check_series,
+    evidence_path,
+    read_episode,
+    read_metrics,
+    read_object,
+    validate_config,
+)
 from examples.epistemic_pragmatic_balance import (
     COMPARISON_OUTPUT,
     COMPARISON_PLOT,
@@ -46,24 +57,14 @@ class _Example:
 
 
 @dataclass(frozen=True)
-class _Episode:
-    steps: int
-    done: bool
-    total_vfe: float
-    total_efe: float
-    observations: list[list[float]]
-    actions: list[list[float]]
-    final_belief: list[float]
-
-
-@dataclass(frozen=True)
 class _RunEvidence:
-    config: dict | None
-    episodes: list[_Episode]
+    settings: dict
+    config: Config
+    first_episode: Episode | None
 
 
 _ROOT = Path(__file__).resolve().parent
-_CONFIG_FIELDS = frozenset(field.name for field in fields(Config) if field.init)
+_PROCESS_LOG = "process.log"
 _BELIEF_PLOTS = ("free_energy.png", "beliefs.png")
 _NAVIGATION_PLOTS = _BELIEF_PLOTS + ("trajectory.png", "summary.png")
 _ANALYSIS_PLOTS = (
@@ -136,109 +137,34 @@ _EXAMPLES = {
 }
 
 
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"non-finite JSON number {text}")
-    return value
+def _read_run_settings(path: Path) -> tuple[dict, Config]:
+    settings = read_object(path)
+    return settings, validate_config(settings)
 
 
-def _number(value) -> bool:
-    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
-
-
-def _positive_int(value) -> bool:
-    return type(value) is int and value > 0
-
-
-def _read_object(path: Path) -> dict:
-    with path.open(encoding="utf-8") as file:
-        data = json.load(file, parse_float=_finite_float, parse_constant=_finite_float)
-    if not isinstance(data, dict):
-        raise ValueError("expected a JSON object")
-    return data
-
-
-def _validate_config(config: dict) -> Config:
-    if missing := _CONFIG_FIELDS - config.keys():
-        raise ValueError(f"missing configuration fields: {', '.join(sorted(missing))}")
-    if unexpected := config.keys() - _CONFIG_FIELDS:
-        names = ", ".join(sorted(map(str, unexpected)))
-        raise ValueError(f"unexpected configuration fields: {names}")
-    return Config.from_dict(config, apply_seed=False)
-
-
-def _read_config(path: Path) -> dict:
-    config = _read_object(path)
-    _validate_config(config)
-    return config
-
-
-def _read_episode(path: Path, config: dict | None, example: _Example) -> _Episode:
-    episode = _read_object(path)
-    steps = episode.get("steps")
-    if not _positive_int(steps):
-        raise ValueError("steps must be a positive integer")
-    done = episode.get("done")
-    if type(done) is not bool:
-        raise ValueError("done must be a boolean")
+def _read_demo_episode(path: Path, settings: dict | None, example: _Example) -> Episode:
+    episode = read_episode(path, settings)
     cap = example.max_steps
     if cap is not None:
-        if steps > cap:
+        if episode.steps > cap:
             raise ValueError(f"steps exceeds the per-episode cap of {cap}")
-        if steps < cap:
+        if episode.steps < cap:
             if example.environment == "oscillator":
                 raise ValueError(f"expected {cap} steps; early termination is not possible")
-            if not done:
+            if not episode.done:
                 raise ValueError(f"expected {cap} steps unless done")
-    if example.environment == "oscillator" and done:
+    if example.environment == "oscillator" and episode.done:
         raise ValueError("oscillator cannot report done within the step cap")
-    for key, dimension in (
-        ("observations", "obs_dim"),
-        ("preferred_observations", "obs_dim"),
-        ("actions", "action_dim"),
-        ("beliefs", "hidden_dim"),
-    ):
-        values = episode.get(key)
-        width = config[dimension] if config is not None else None
-        if (
-            not isinstance(values, list)
-            or len(values) != steps
-            or any(
-                not isinstance(row, list)
-                or not row
-                or (width is not None and len(row) != width)
-                or not all(map(_number, row))
-                for row in values
-            )
-        ):
-            raise ValueError(
-                f"{key} must contain {steps} finite vectors of the configured dimension"
-            )
     if example.output_name == COMPARISON_OUTPUT:
-        if any(preferred != [2.0, 2.0] for preferred in episode["preferred_observations"]):
+        if any(preferred != [2.0, 2.0] for preferred in episode.preferred_observations):
             raise ValueError("sweep preferred_observations must all equal [2.0, 2.0]")
-        if any(len(action) != 2 for action in episode["actions"]):
+        if any(len(action) != 2 for action in episode.actions):
             raise ValueError("sweep actions must have two coordinates")
-    for metric in ("vfe", "efe"):
-        total, average = episode.get(f"total_{metric}"), episode.get(f"avg_{metric}")
-        if not _number(total) or not _number(average) or not math.isclose(total / steps, average):
-            raise ValueError(f"total_{metric} and avg_{metric} must be finite and agree with steps")
-    return _Episode(
-        steps,
-        done,
-        episode["total_vfe"],
-        episode["total_efe"],
-        episode["observations"],
-        episode["actions"],
-        episode["beliefs"][-1],
-    )
+    return episode
 
 
-def _check_goal_stop(distances: list[float], episode: _Episode, index: int, *, grid: bool) -> None:
+def _check_goal_stop(distances: list[float], episode: Episode, index: int, *, grid: bool) -> None:
     for step, distance in enumerate(distances):
-        if distance < 0:
-            raise ValueError(f"episode {index:04d} distance_to_goal cannot be negative")
         reached = distance == 0 if grid else distance < 0.1
         if step < episode.steps - 1:
             if reached:
@@ -264,7 +190,7 @@ def _grid_cell(observation: list[float], step: int) -> tuple[int, int]:
 
 
 def _check_grid_coverage(
-    episodes: list[_Episode], counts: list[float], distances: list[float]
+    episodes: list[Episode], counts: list[float], distances: list[float]
 ) -> None:
     visited = set()
     observations = chain.from_iterable(episode.observations for episode in episodes)
@@ -280,7 +206,7 @@ def _check_grid_coverage(
             )
 
 
-def _check_oscillator_distances(episode: _Episode, distances: list[float], index: int) -> None:
+def _check_oscillator_distances(episode: Episode, distances: list[float], index: int) -> None:
     x = y = travel = 0.0
     for step, (action, recorded) in enumerate(zip(episode.actions, distances)):
         if len(action) != 2:
@@ -294,8 +220,7 @@ def _check_oscillator_distances(episode: _Episode, distances: list[float], index
         # The environment accumulates in float32; account for rounding along the path.
         tolerance = (step + 4) * _FLOAT32_EPS * (2.0 + travel)
         if (
-            recorded < 0
-            or not math.isfinite(expected)
+            not math.isfinite(expected)
             or not math.isfinite(tolerance)
             or not math.isclose(recorded, expected, rel_tol=0.0, abs_tol=tolerance)
         ):
@@ -304,44 +229,29 @@ def _check_oscillator_distances(episode: _Episode, distances: list[float], index
             )
 
 
-def _read_metrics(path: Path, episodes: list[_Episode], example: _Example) -> dict:
-    metrics = _read_object(path)
-    timesteps = metrics.get("timesteps")
-    if (
-        not isinstance(timesteps, list)
-        or not timesteps
-        or any(type(step) is not int for step in timesteps)
-    ):
-        raise ValueError("timesteps must be a nonempty integer series")
-    count = len(timesteps)
-    if episodes:
-        expected_steps = chain.from_iterable(range(episode.steps) for episode in episodes)
-        if count != sum(episode.steps for episode in episodes) or any(
-            a != b for a, b in zip(timesteps, expected_steps)
-        ):
-            raise ValueError("timesteps disagree with the sequence of episode lengths")
+def _check_sweep_distances(
+    episode: Episode, distances: list[float], index: int, config: Config
+) -> None:
+    # The environment subtracts the goal and computes the norm in the saved dtype.
+    tolerance = 4 * torch.finfo(config.dtype).eps
+    for step, ((x, y), recorded) in enumerate(zip(episode.observations, distances)):
+        expected = math.hypot(x - 2.0, y - 2.0)
+        if not math.isclose(recorded, expected, rel_tol=tolerance):
+            raise ValueError(
+                f"episode {index:04d} distance_to_goal disagrees with sweep observation at step {step}"
+            )
 
-    def check_series(values, key):
-        if not isinstance(values, list) or len(values) != count or not all(map(_number, values)):
-            raise ValueError(f"{key} must contain {count} finite values")
 
-    for key in ("vfe", "efe", "distance_to_goal"):
-        check_series(metrics.get(key), key)
-    for key in ("vfe", "efe"):
-        values = iter(metrics[key])
-        for index, episode in enumerate(episodes):
-            # Match the runner's stepwise accumulation, including for signed EFE.
-            total = 0.0
-            for value in islice(values, episode.steps):
-                total += value
-            if not math.isclose(total, getattr(episode, f"total_{key}"), abs_tol=1e-9):
-                raise ValueError(f"{key} total disagrees with episode {index:04d}")
-    custom = metrics.get("custom")
-    if not isinstance(custom, dict):
-        raise ValueError("custom must be a JSON object")
+def _read_demo_metrics(
+    path: Path, episodes: list[Episode], example: _Example, config: Config | None
+) -> dict:
+    metrics = read_metrics(path, episodes)
+    custom = metrics["custom"]
     custom_metric = _CUSTOM_METRICS.get(example.environment)
     if custom_metric is not None:
-        check_series(custom.get(custom_metric), f"custom.{custom_metric}")
+        check_series(
+            custom.get(custom_metric), f"custom.{custom_metric}", len(metrics["timesteps"])
+        )
 
     distances = metrics["distance_to_goal"]
     if example.environment == "grid":
@@ -353,79 +263,14 @@ def _read_metrics(path: Path, episodes: list[_Episode], example: _Example) -> di
     for index, episode in enumerate(episodes):
         end = start + episode.steps
         if example.environment in ("navigation", "grid"):
-            _check_goal_stop(
-                distances[start:end], episode, index, grid=example.environment == "grid"
-            )
+            episode_distances = distances[start:end]
+            if example.output_name == COMPARISON_OUTPUT and config is not None:
+                _check_sweep_distances(episode, episode_distances, index, config)
+            _check_goal_stop(episode_distances, episode, index, grid=example.environment == "grid")
         elif example.environment == "oscillator":
             _check_oscillator_distances(episode, distances[start:end], index)
         start = end
     return metrics
-
-
-def _check_checkpoint(
-    path: Path, config: dict | None, last_episode: _Episode | None, *, deterministic: bool
-) -> None:
-    try:
-        state = torch.load(path, map_location="cpu", weights_only=True)
-    except (
-        EOFError,
-        IndexError,
-        KeyError,
-        OverflowError,
-        RuntimeError,
-        TypeError,
-        UnpicklingError,
-    ) as error:
-        raise ValueError(f"unreadable PyTorch checkpoint: {error}") from error
-    if not isinstance(state, dict):
-        raise ValueError("expected a saved agent state")
-    for section in ("models", "beliefs", "policy", "config"):
-        if not isinstance(state.get(section), dict):
-            raise ValueError(f"checkpoint {section} must be a dictionary")
-
-    restore_config = _validate_config(state["config"])
-    if config is not None and state["config"] != config:
-        raise ValueError("checkpoint configuration disagrees with config.json")
-    restore_config.device = torch.device("cpu")
-
-    for name in ("generative", "transition"):
-        model = state["models"].get(name)
-        if not isinstance(model, dict) or not model:
-            raise ValueError(f"checkpoint models.{name} must be a nonempty state dictionary")
-        if not all(isinstance(key, str) for key in model):
-            raise ValueError(f"checkpoint models.{name} parameter names must be strings")
-    for section, names, width in (
-        (
-            "beliefs",
-            ("mean", "log_std", "prior_mean", "prior_log_std"),
-            restore_config.hidden_dim,
-        ),
-        ("policy", ("action_mean", "action_log_std"), restore_config.action_dim),
-    ):
-        for name in names:
-            vector = state[section].get(name)
-            if (
-                not isinstance(vector, list)
-                or len(vector) != width
-                or not all(map(_number, vector))
-            ):
-                raise ValueError(
-                    f"checkpoint {section}.{name} must be a vector of {width} finite numbers"
-                )
-
-    try:
-        with torch.random.fork_rng(devices=[]):
-            ActiveInferenceAgent(restore_config).load_state(state)
-    except (OverflowError, RuntimeError, TypeError, ValueError) as error:
-        raise ValueError(f"could not restore checkpoint: {error}") from error
-    if last_episode is not None:
-        # Both artifacts serialize the same post-update tensors as numeric lists.
-        if state["beliefs"]["mean"] != last_episode.final_belief:
-            raise ValueError(
-                "checkpoint belief mean disagrees with the final episode's last belief"
-            )
-        if deterministic and state["policy"]["action_mean"] != last_episode.actions[-1]:
-            raise ValueError("checkpoint action mean disagrees with the final deterministic action")
 
 
 class _ReportContents(HTMLParser):
@@ -469,13 +314,16 @@ class _ReportContents(HTMLParser):
             self._text.append(data)
 
 
-def _check_report(path: Path, metrics: dict | None, config: dict | None) -> None:
+def _check_report(path: Path, metrics: dict | None, config: Config | None, work_dir: Path) -> None:
     text = path.read_text(encoding="utf-8").strip()
     if text[:15].lower() != "<!doctype html>" or text[-7:].lower() != "</html>":
         raise ValueError("expected a complete HTML report")
     parser = _ReportContents()
-    parser.feed(text)
-    parser.close()
+    try:
+        parser.feed(text)
+        parser.close()
+    except AssertionError as error:
+        raise ValueError(f"invalid HTML report: {error}") from error
     if len(parser.sources) != len(_REPORT_PLOTS):
         raise ValueError(
             f"expected {len(_REPORT_PLOTS)} embedded plots, found {len(parser.sources)}"
@@ -492,7 +340,8 @@ def _check_report(path: Path, metrics: dict | None, config: dict | None) -> None
             raise ValueError(f"invalid base64 for embedded {plot}") from error
         try:
             # The producer embeds the exact bytes it saves in each detached plot.
-            if not embedded or embedded != path.with_name(plot).read_bytes():
+            saved_plot = _evidence_file(work_dir, path.with_name(plot))
+            if not embedded or embedded != saved_plot.read_bytes():
                 raise ValueError(f"embedded {plot} does not match the saved plot")
         except FileNotFoundError as error:
             raise ValueError(f"saved plot for embedded {plot} is missing") from error
@@ -502,7 +351,7 @@ def _check_report(path: Path, metrics: dict | None, config: dict | None) -> None
         seen.add(digest)
 
     if config is not None:
-        candidates = str(config["num_rollouts"])
+        candidates = str(config.num_rollouts)
         if parser.metrics.get("Candidates per step") != [candidates]:
             raise ValueError(
                 f"Candidates per step disagrees with config.json (expected {candidates})"
@@ -544,9 +393,8 @@ def _check_media(path: Path, *, expected_frames: int | None = None) -> None:
             raise ValueError(f"invalid {image_format} image: {error}") from error
 
 
-def _sweep_start(episode: _Episode, config: dict) -> tuple[list[float], list[float]]:
-    dtype = getattr(torch, config["dtype"].removeprefix("torch."))
-    eps = torch.finfo(dtype).eps
+def _sweep_start(episode: Episode, config: Config) -> tuple[list[float], list[float]]:
+    eps = torch.finfo(config.dtype).eps
     position, tolerance = [], []
     for observation, action in zip(episode.observations[0], episode.actions[0]):
         movement = 0.1 * action
@@ -555,58 +403,124 @@ def _sweep_start(episode: _Episode, config: dict) -> tuple[list[float], list[flo
     return position, tolerance
 
 
+def _evidence_file(root: Path, path: Path) -> Path:
+    evidence_path(root, path)
+    if not S_ISREG(path.lstat().st_mode):
+        raise ValueError("expected a regular file")
+    return path
+
+
+def _directory_entries(
+    root: Path, directory: Path, errors: list[str]
+) -> Iterator[tuple[Path, bool]]:
+    """List real entries with a directory flag, without following links."""
+    try:
+        with os.scandir(evidence_path(root, directory)) as scan:
+            entries = sorted(scan, key=lambda entry: entry.name)
+    except (OSError, ValueError) as error:
+        errors.append(f"{directory.relative_to(root)}: {error}")
+        return
+
+    for entry in entries:
+        path = directory / entry.name
+        try:
+            if entry.is_symlink():
+                raise ValueError("symbolic links are not allowed")
+            if entry.is_dir(follow_symlinks=False):
+                yield path, True
+            elif entry.is_file(follow_symlinks=False):
+                yield evidence_path(directory, path), False
+            else:
+                raise ValueError("expected a directory or regular file")
+        except (OSError, ValueError) as error:
+            errors.append(f"{path.relative_to(root)}: {error}")
+
+
+def _check_readable(path: Path) -> None:
+    # Logs and other unparsed evidence need not be nonempty or UTF-8.
+    with path.open("rb", buffering=0) as file:
+        file.read(1)
+
+
 class _ArtifactValidator:
     def __init__(self, work_dir: Path):
         self.work_dir = work_dir
         self.errors: list[str] = []
+        self._entries: dict[Path, list[tuple[Path, bool]]] = {}
+        self._checked: set[Path] = set()
+        pending = [work_dir]
+        while pending:
+            directory = pending.pop()
+            entries = self._entries[directory] = list(
+                _directory_entries(work_dir, directory, self.errors)
+            )
+            pending.extend(path for path, is_dir in entries if is_dir)
+
+    def _artifact_files(self) -> Iterator[Path]:
+        output_dir = self.work_dir / "output"
+        return (
+            path
+            for directory, entries in self._entries.items()
+            if directory.is_relative_to(output_dir)
+            for path, is_dir in entries
+            if not is_dir
+        )
+
+    def artifacts(self) -> list[str]:
+        return sorted(path.relative_to(self.work_dir).as_posix() for path in self._artifact_files())
 
     def check(self, path: Path, reader):
         name = path.relative_to(self.work_dir)
+        self._checked.add(path)
         try:
-            return reader(path)
+            return reader(_evidence_file(self.work_dir, path))
         except FileNotFoundError:
             self.errors.append(f"{name}: missing")
         except (OSError, ValueError) as error:
             self.errors.append(f"{name}: {error}")
         return None
 
-    def experiment(self, directory: Path, example: _Example, weights=None) -> _RunEvidence:
+    def experiment(self, directory: Path, example: _Example, weights=None) -> _RunEvidence | None:
         config_path = directory / "config/config.json"
-        config = self.check(config_path, _read_config)
+        run_settings = self.check(config_path, _read_run_settings)
+        settings, config = run_settings if run_settings is not None else (None, None)
         if (
             config is not None
             and weights is not None
-            and (config["epistemic_weight"], config["pragmatic_weight"]) != weights
+            and (config.epistemic_weight, config.pragmatic_weight) != weights
         ):
             self.errors.append(
                 f"{config_path.relative_to(self.work_dir)}: expected weights {weights}"
             )
         data_dir = directory / "data"
         expected = [data_dir / f"episode_{episode:04d}.json" for episode in range(example.episodes)]
-        for path in sorted(set(data_dir.glob("episode_*.json")).difference(expected)):
-            self.errors.append(f"{path.relative_to(self.work_dir)}: unexpected episode file")
+        for path, _ in self._entries.get(data_dir, ()):
+            if path.match("episode_*.json") and path not in expected:
+                self.errors.append(f"{path.relative_to(self.work_dir)}: unexpected episode file")
         episodes = []
         last_episode = None
         for path in expected:
-            last_episode = self.check(path, lambda file: _read_episode(file, config, example))
+            last_episode = self.check(
+                path, lambda file: _read_demo_episode(file, settings, example)
+            )
             if last_episode is not None:
                 episodes.append(last_episode)
         if len(episodes) != example.episodes:
             episodes.clear()
         metrics = self.check(
             directory / "logs/metrics.json",
-            lambda file: _read_metrics(file, episodes, example),
+            lambda file: _read_demo_metrics(file, episodes, example, config),
         )
         self.check(
             directory / "checkpoints/final_checkpoint.pt",
-            lambda file: _check_checkpoint(
-                file, config, last_episode, deterministic=example.deterministic
+            lambda file: check_checkpoint(
+                file, settings, last_episode, deterministic=example.deterministic
             ),
         )
         for filename in example.plots:
             path = directory / "visualizations" / filename
             if path.suffix == ".html":
-                self.check(path, lambda file: _check_report(file, metrics, config))
+                self.check(path, lambda file: _check_report(file, metrics, config, self.work_dir))
             else:
                 self.check(path, _check_media)
         expected_frames = last_episode.steps if last_episode is not None else None
@@ -615,43 +529,44 @@ class _ArtifactValidator:
                 directory / "animations" / filename,
                 lambda file: _check_media(file, expected_frames=expected_frames),
             )
-        return _RunEvidence(config, episodes)
+        if run_settings is None:
+            return None
+        return _RunEvidence(*run_settings, episodes[0] if episodes else None)
 
     def validate(self, example: _Example) -> None:
         directory = self.work_dir / "output" / example.output_name
         if example.output_name == COMPARISON_OUTPUT:
             self.check(directory / COMPARISON_PLOT, _check_media)
             runs = {balance_run_name(*weights): weights for weights in SWEEP_SETTINGS}
-            for path in sorted(directory.glob("*/")):
-                if path.name not in runs:
+            for path, is_dir in self._entries.get(directory, ()):
+                if is_dir and path.name not in runs:
                     self.errors.append(f"{path.relative_to(self.work_dir)}: unexpected balance run")
             reference = reference_start = None
             for subrun, weights in runs.items():
                 run_dir = directory / subrun
                 run = self.experiment(run_dir, example, weights)
-                config = run.config
-                if config is None:
+                if run is None:
                     continue
                 path = run_dir.relative_to(self.work_dir)
-                if config["seed"] != SWEEP_SEED:
+                if run.config.seed != SWEEP_SEED:
                     self.errors.append(f"{path}/config/config.json: expected seed {SWEEP_SEED}")
                 if reference is None:
-                    reference = config
+                    reference = run.settings
                 else:
                     changed = sorted(
                         key
-                        for key in config
+                        for key in run.settings
                         if key not in ("seed", "epistemic_weight", "pragmatic_weight")
-                        and config[key] != reference[key]
+                        and run.settings[key] != reference[key]
                     )
                     if changed:
                         self.errors.append(
                             f"{path}/config/config.json: "
                             f"non-weight settings differ across comparison arms: {', '.join(changed)}"
                         )
-                if not run.episodes:
+                if run.first_episode is None:
                     continue
-                position, tolerance = _sweep_start(run.episodes[0], config)
+                position, tolerance = _sweep_start(run.first_episode, run.config)
                 if not all(map(math.isfinite, position)):
                     self.errors.append(
                         f"{path}/data/episode_0000.json: non-finite initial position"
@@ -672,11 +587,15 @@ class _ArtifactValidator:
         else:
             self.experiment(directory, example)
 
+        for path in self._artifact_files():
+            if path not in self._checked:
+                self.check(path, _check_readable)
+
 
 def _run_example(script: Path, work_dir: Path, example: _Example) -> dict:
     work_dir.mkdir()
-    log_path = work_dir / "process.log"
-    validation = _ArtifactValidator(work_dir)
+    log_path = work_dir / _PROCESS_LOG
+    errors = []
     started = time.monotonic()
     returncode = None
     env = {**os.environ, "MPLBACKEND": "Agg"}
@@ -685,7 +604,7 @@ def _run_example(script: Path, work_dir: Path, example: _Example) -> dict:
     with log_path.open("wb") as log:
         try:
             result = subprocess.run(
-                [sys.executable, str(script)],
+                [sys.executable, "-u", str(script)],
                 cwd=work_dir,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -695,27 +614,27 @@ def _run_example(script: Path, work_dir: Path, example: _Example) -> dict:
             )
             returncode = result.returncode
             if returncode != 0:
-                validation.errors.append(f"child exited with status {returncode}")
+                errors.append(f"child exited with status {returncode}")
         except subprocess.TimeoutExpired:
-            validation.errors.append(f"child timed out after {example.timeout}s")
+            errors.append(f"child timed out after {example.timeout}s")
         except OSError as error:
-            validation.errors.append(f"could not start child: {error}")
+            errors.append(f"could not start child: {error}")
     elapsed = time.monotonic() - started
+    validation = _ArtifactValidator(work_dir)
+    validation.check(log_path, _check_readable)
     if returncode == 0:
         validation.validate(example)
-    artifacts = sorted(
-        path.relative_to(work_dir).as_posix()
-        for path in (work_dir / "output").rglob("*")
-        if path.is_file()
-    )
+    errors.extend(validation.errors)
     return {
-        "success": not validation.errors,
+        "success": not errors,
         "returncode": returncode,
         "execution_time": elapsed,
         "work_dir": str(work_dir),
         "log": str(log_path),
-        "artifacts": artifacts,
-        "errors": validation.errors,
+        "relative_work_dir": work_dir.name,
+        "relative_log": f"{work_dir.name}/{_PROCESS_LOG}",
+        "artifacts": validation.artifacts(),
+        "errors": errors,
     }
 
 
@@ -742,8 +661,8 @@ def _write_reports(output_root: Path, results: dict[str, dict]) -> int:
             (
                 "",
                 f"{name}: {status} ({result['execution_time']:.2f}s)",
-                f"  Working directory: {result['work_dir']}",
-                f"  Child log: {result['log']}",
+                f"  Working directory: {result['relative_work_dir']}",
+                f"  Child log: {result['relative_log']}",
             )
         )
         lines.extend(f"  Error: {error}" for error in result["errors"])
@@ -756,13 +675,131 @@ def _write_reports(output_root: Path, results: dict[str, dict]) -> int:
     return failed
 
 
+def _reported_artifacts(name: str, result: object, errors: list[str]) -> set[str] | None:
+    source = f"report.json: results.{name}"
+    if not isinstance(result, dict):
+        errors.append(f"{source} must be a JSON object")
+        return None
+
+    if result.get("success") is not True:
+        errors.append(f"{source}.success must be true")
+    returncode = result.get("returncode")
+    if type(returncode) is not int or returncode != 0:
+        errors.append(f"{source}.returncode must be 0")
+    if result.get("errors") != []:
+        errors.append(f"{source}.errors must be an empty list")
+
+    elapsed = result.get("execution_time")
+    if type(elapsed) not in (int, float) or not 0 <= elapsed <= sys.float_info.max:
+        errors.append(f"{source}.execution_time must be a finite nonnegative number")
+    for field in ("work_dir", "log"):
+        value = result.get(field)
+        if not isinstance(value, str) or not value:
+            errors.append(f"{source}.{field} must be a nonempty string")
+    if "relative_work_dir" in result or "relative_log" in result:
+        for field, expected in (
+            ("relative_work_dir", name),
+            ("relative_log", f"{name}/{_PROCESS_LOG}"),
+        ):
+            if result.get(field) != expected:
+                errors.append(f"{source}.{field} must equal {expected!r}")
+
+    paths = result.get("artifacts")
+    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+        errors.append(f"{source}.artifacts must be a list of strings")
+        return None
+    declared = set(paths)
+    if len(declared) != len(paths):
+        errors.append(f"{source}.artifacts contains duplicate entries")
+    return declared
+
+
+def _verify_report(root: Path, errors: list[str]) -> int:
+    try:
+        report = read_object(_evidence_file(root, root / "report.json"))
+    except FileNotFoundError:
+        errors.append("report.json: missing")
+        return 0
+    except (OSError, ValueError) as error:
+        errors.append(f"report.json: {error}")
+        return 0
+
+    results = report.get("results")
+    if not isinstance(results, dict):
+        errors.append("report.json: results must be a JSON object")
+        return 0
+    if not results:
+        errors.append("report.json: results must include at least one example")
+    timestamp = report.get("timestamp")
+    if not isinstance(timestamp, str) or not timestamp:
+        errors.append("report.json: timestamp must be a nonempty string")
+    successful = sum(
+        isinstance(result, dict) and result.get("success") is True for result in results.values()
+    )
+    for field, expected in (
+        ("total_examples", len(results)),
+        ("successful", successful),
+        ("failed", len(results) - successful),
+    ):
+        value = report.get(field)
+        if type(value) is not int or value != expected:
+            errors.append(f"report.json: {field} must equal {expected}")
+
+    directories = {path.name for path, is_dir in _directory_entries(root, root, errors) if is_dir}
+    for name in sorted(directories.difference(results)):
+        errors.append(f"{name}: directory is not included in report.json results")
+
+    for name, result in results.items():
+        example = _EXAMPLES.get(name)
+        if example is None:
+            errors.append(f"report.json: unknown example {name!r}")
+            continue
+        declared = _reported_artifacts(name, result, errors)
+        if name not in directories:
+            errors.append(f"{name}: missing example directory")
+            continue
+
+        # Neither the producer's locations nor the declared inventory are read paths.
+        work_dir = root / name
+        validation = _ArtifactValidator(work_dir)
+        validation.check(work_dir / _PROCESS_LOG, _check_readable)
+        validation.validate(example)
+        errors.extend(f"{name}/{error}" for error in validation.errors)
+        if declared is not None:
+            actual = set(validation.artifacts())
+            for path in sorted(declared - actual):
+                errors.append(f"{name}: missing artifact listed in report.json: {path!r}")
+            for path in sorted(actual - declared):
+                errors.append(f"{name}: artifact not listed in report.json: {path!r}")
+    return len(results)
+
+
+def _verify_collection(root: Path) -> int:
+    errors: list[str] = []
+    count = _verify_report(root, errors)
+    if errors:
+        for error in errors:
+            print(f"{root}: {error}", file=sys.stderr)
+        return 1
+    print(f"Verified {count} example(s) in {root}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-root", type=Path, help="new directory for artifacts and reports")
     parser.add_argument(
         "--example", action="append", choices=_EXAMPLES, help="run only this example (repeatable)"
     )
+    parser.add_argument(
+        "--verify-root", type=Path, help="check an existing collection without rerunning examples"
+    )
     args = parser.parse_args(argv)
+    if args.verify_root is not None:
+        if args.example is not None or args.output_root is not None:
+            parser.error("--verify-root cannot be combined with --example or --output-root")
+        return _verify_collection(args.verify_root.expanduser().absolute())
+
     try:
         if args.output_root is None:
             output_root = Path(
@@ -770,8 +807,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             output_root = args.output_root.expanduser().absolute()
+            # Parent aliases are allowed, but the destination must not exist, even as a symlink.
             output_root.mkdir(parents=True, exist_ok=False)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         parser.error(f"could not create a fresh output directory: {error}")
 
     scripts = _ROOT / "examples"

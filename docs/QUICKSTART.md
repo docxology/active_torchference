@@ -58,26 +58,50 @@ run_root=$(mktemp -d "${TMPDIR:-/tmp}/torchference.XXXXXX")
 
 The command prints a single JSON summary to stdout, including
 `experiment_dir`, `episodes`, and `total_steps`, without progress logs.
-`--steps` caps each episode; the environment can end an episode sooner.
-Choose `continuous` (the default), `grid`, or `oscillator`.
+`--steps` caps each episode; an environment's goal or its own timeout
+can end the episode sooner. Choose `continuous` (the default), `grid`,
+or `oscillator`.
 The default output root is `output/`; use a disposable root as shown to
 keep new runs separate from tracked artifacts. `--name` is a single
 directory name that must be unused under the chosen root. Omit it to
 generate a fresh name automatically.
 
-Replay `trial` from the start in a new directory:
+## Verify or replay a saved run
+
+Move the whole run directory and verify it in its new location. The
+installed `active-torchference` command works outside the checkout;
+this example uses its equivalent `python -I -m active_torchference`
+with the virtual environment's interpreter and Python's isolated mode:
 
 ```sh
-.venv/bin/active-torchference --replay "$run_root/trial" \
+mv "$run_root/trial" "$run_root/relocated-trial"
+python="$PWD/.venv/bin/python"
+(cd "$run_root" && "$python" -I -m active_torchference --verify "$run_root/relocated-trial")
+```
+
+`--verify` accepts no other options except `--help`. On success (exit
+`0`), stdout is one JSON object: the usual run summary with the current
+`experiment_dir` and `"verified": true`. Invalid evidence gives a
+diagnostic on stderr, no stdout, and exit `1`; invalid command usage
+exits `2`. Verification checks saved evidence on CPU, even if the run
+used an accelerator. It does not run an experiment or modify the
+artifacts. Only verify trusted PyTorch checkpoints: a pass shows internal
+consistency, not proof of origin or reproducibility.
+
+To **rerun** the experiment from the start instead, use `--replay`:
+
+```sh
+.venv/bin/active-torchference --replay "$run_root/relocated-trial" \
   --output-root "$run_root" --name replay
 ```
 
-`--replay` reads the complete `config/config.json` and `metadata/run.json`
-from the original run, not its checkpoint. Only `--output-root` and
-`--name` may accompany it; the destination must be fresh and outside the
-original run directory. The CLI reuses the recorded seed and run options.
-For reproducibility, use the same code, software versions, device, and
-dtype. See [randomness and reproducibility](ARCHITECTURE.md#randomness-and-reproducibility)
+Replay reads only the complete `config/config.json` and `metadata/run.json`
+from the source. It neither verifies the rest of the evidence nor restores
+the checkpoint. Only `--output-root` and `--name` may accompany it; the
+destination must be fresh and outside the source run directory. The CLI
+reuses the recorded seed and run options. For reproducibility, use the
+same code, software versions, device, and dtype. See
+[randomness and reproducibility](ARCHITECTURE.md#randomness-and-reproducibility)
 for what `--deterministic` does and does not control.
 
 To start a new experiment using only the saved agent settings, use
@@ -86,7 +110,7 @@ invokes the same CLI:
 
 ```sh
 .venv/bin/python -m active_torchference --environment oscillator --episodes 1 --steps 3 \
-  --config "$run_root/trial/config/config.json" --deterministic \
+  --config "$run_root/relocated-trial/config/config.json" --deterministic \
   --output-root "$run_root" --name from-config
 ```
 

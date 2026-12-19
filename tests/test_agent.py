@@ -1,10 +1,15 @@
 """Tests for Active Inference agent."""
 
+import json
+from collections import namedtuple
+
 import pytest
 import torch
 
 from active_torchference.agent import ActiveInferenceAgent
 from active_torchference.config import Config
+from active_torchference.environment import OscillatorEnvironment
+from active_torchference.orchestrators import ExperimentRunner, Logger, OutputManager
 
 
 @pytest.fixture(autouse=True)
@@ -51,15 +56,28 @@ def test_agent_step_updates_beliefs_and_policy(agent):
 def test_step_matches_explicit_loop_with_public_overrides(grad_enabled):
     class TransformedAgent(ActiveInferenceAgent):
         def perceive(self, observation, num_iterations=None):
-            return super().perceive(observation.square(), num_iterations=num_iterations)
+            transformed = observation.square()
+            return {
+                **super().perceive(transformed, num_iterations=num_iterations),
+                "transformed_observation": transformed,
+                "efe": transformed.sum(),
+            }
 
         def plan(self, preferred_obs):
-            info = super().plan((preferred_obs.squeeze(0) - 2**24).flip(0))
+            goal = (preferred_obs.squeeze(0) - 2**24).flip(0)
+            info = super().plan(goal)
             return {
                 **info,
+                "transformed_goal": goal,
                 "belief_mean": info["action_mean"],
                 "belief_std": info["action_std"],
                 "vfe": info["efe"],
+                "vfe_initial": info["efe_history"][0],
+                "vfe_final": info["efe_history"][-1],
+                "vfe_history": info["efe_history"],
+                "vfe_likelihood": info["efe"] + 1,
+                "vfe_complexity": info["efe"] + 2,
+                "action": info["action_mean"],
             }
 
         def act(self, deterministic=False):
@@ -86,7 +104,13 @@ def test_step_matches_explicit_loop_with_public_overrides(grad_enabled):
     perception_info = explicit.perceive(observation)
     planning_info = explicit.plan(preferred_obs)
     expected_action = explicit.act()
-    expected_info = {**perception_info, **planning_info, "action": expected_action}
+    expected_info = {
+        **planning_info,
+        **perception_info,
+        "predicted_obs": planning_info["predicted_obs"],
+        "efe": planning_info["efe"],
+        "action": expected_action,
+    }
 
     torch.testing.assert_close(actual_action, expected_action, rtol=0, atol=0)
     torch.testing.assert_close(actual_info, expected_info, rtol=0, atol=0)
@@ -98,6 +122,47 @@ def test_step_matches_explicit_loop_with_public_overrides(grad_enabled):
         torch.testing.assert_close(
             agent.get_history()[history_key][0], perception_info[perception_key], rtol=0, atol=0
         )
+
+
+def test_runner_persists_perception_instead_of_planner_forecasts(tmp_path):
+    posterior_beliefs, forecasts, vfe, efe = [], [], [], []
+
+    class ForecastingAgent(ActiveInferenceAgent):
+        def perceive(self, observation, num_iterations=None):
+            info = super().perceive(observation, num_iterations=num_iterations)
+            posterior_beliefs.append(info["belief_mean"].tolist())
+            vfe.append(info["vfe"].item())
+            return info
+
+        def plan(self, preferred_obs):
+            info = super().plan(preferred_obs)
+            forecast = info["predicted_obs"][0]
+            forecasts.append(forecast.tolist())
+            efe.append(info["efe"].item())
+            return {
+                **info,
+                "belief_mean": forecast,
+                "belief_std": info["action_std"],
+                "vfe": info["efe"],
+            }
+
+    config = Config(num_belief_iterations=2, num_policy_iterations=1, num_rollouts=2, horizon=1)
+    output = OutputManager(output_root=tmp_path, experiment_name="forecasts", exist_ok=False)
+    logger = Logger(output_manager=output)
+    runner = ExperimentRunner(
+        ForecastingAgent(config), OscillatorEnvironment(config, noise_std=0), logger=logger
+    )
+    runner.run(num_episodes=1, max_steps_per_episode=2, deterministic=True, verbose=False)
+
+    episode = json.loads((output.data_dir / "episode_0000.json").read_text(encoding="utf-8"))
+    metrics = json.loads((output.logs_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert episode["steps"] == 2
+    assert episode["beliefs"] == posterior_beliefs != forecasts
+    assert metrics["vfe"] == vfe != efe
+    assert metrics["efe"] == efe
+    assert episode["total_vfe"] == sum(vfe)
+    assert episode["avg_vfe"] == sum(vfe) / 2
+    assert logger.get_summary()["vfe_mean"] == pytest.approx(sum(vfe) / 2)
 
 
 def test_step_matches_explicit_loop_with_class_level_plan_wrapper():
@@ -327,6 +392,58 @@ def test_agent_history_keeps_independent_snapshots(agent):
         assert all(
             value.device.type == "cpu" and not value.requires_grad for value in timestep.values()
         )
+
+
+def test_agent_history_snapshots_tuples_with_reused_planner_storage():
+    PolicyDiagnostic = namedtuple("PolicyDiagnostic", ("maximum", "scores"))
+    scratch = torch.zeros((), requires_grad=True).clone()
+
+    class ReusingPlannerAgent(ActiveInferenceAgent):
+        def plan(self, preferred_obs):
+            info = super().plan(preferred_obs)
+            with torch.no_grad():
+                scratch.copy_(info["efe"])
+            diagnostic = PolicyDiagnostic(torch.max(info["efe_per_policy"], dim=0), (scratch,))
+            info["efe_components"] = [
+                *info["efe_components"],
+                {"diagnostic": ("planning_score", diagnostic)},
+            ]
+            return info
+
+    agent = ReusingPlannerAgent(
+        Config(num_belief_iterations=1, num_policy_iterations=1, num_rollouts=2, horizon=1)
+    )
+    _, first = agent.step(torch.tensor([1.0, 2.0]), torch.tensor([1.5, 2.5]))
+    _, second = agent.step(torch.tensor([-1.0, 0.0]), torch.tensor([8.0, -8.0]))
+
+    assert not torch.equal(first["efe"], second["efe"])
+    assert scratch.requires_grad and scratch.grad_fn is not None
+    for info in (first, second):
+        maximum = info["efe_components"][-1]["diagnostic"][1].maximum
+        maximum.values.add_(7)
+        maximum.indices.add_(7)
+
+    for components, info in zip(
+        agent.get_history()["efe_components"], (first, second), strict=True
+    ):
+        entry = components[-1]["diagnostic"]
+        assert type(entry) is tuple
+        label, diagnostic = entry
+        assert label == "planning_score"
+        assert type(diagnostic) is PolicyDiagnostic
+        assert type(diagnostic.scores) is tuple
+        (score,) = diagnostic.scores
+        maximum = diagnostic.maximum
+        expected_maximum = torch.max(info["efe_per_policy"], dim=0)
+        assert type(maximum) is type(expected_maximum)
+        for snapshot, expected in (
+            (score, info["efe"]),
+            (maximum.values, expected_maximum.values),
+            (maximum.indices, expected_maximum.indices),
+        ):
+            assert snapshot.device.type == "cpu"
+            assert not snapshot.requires_grad and snapshot.grad_fn is None
+            torch.testing.assert_close(snapshot, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("name", ["observation", "preferred_obs"])

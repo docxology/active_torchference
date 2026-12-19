@@ -1,12 +1,13 @@
 """Check the example harness with real, small artifacts and child processes."""
 
 from dataclasses import replace
+from functools import partial
 import json
 from math import dist
 import os
 from pathlib import Path
 import re
-from shutil import copyfile
+from shutil import copyfile, copytree
 import subprocess
 import sys
 from zlib import crc32
@@ -25,12 +26,15 @@ from active_torchference import (
     OscillatorEnvironment,
     OutputManager,
 )
+from active_torchference._artifacts import read_object
 from active_torchference.orchestrators import ExperimentRunner, Logger, Visualizer
 from examples import epistemic_pragmatic_balance as balance
 import run_all_examples as runner
 
 
-def _write_run(directory, *, episode_steps=(2,), done=False, num_rollouts=5, seed=None):
+def _write_run(
+    directory, *, episode_steps=(2,), done=False, num_rollouts=5, seed=None, goal=(1.0, 1.0)
+):
     config = Config(num_rollouts=num_rollouts)
     config.seed = seed
     logger = Logger(
@@ -50,11 +54,12 @@ def _write_run(directory, *, episode_steps=(2,), done=False, num_rollouts=5, see
         for step in range(steps):
             vfe, efe = 1.0 + step, 2.0 + step
             at_goal = done and step == steps - 1
-            distance = 0.0 if at_goal else 1.0
+            observation = goal if at_goal else (0.2, 0.3)
+            distance = dist(observation, goal)
             logger.log_step(step, {"vfe": vfe, "efe": efe}, {"distance_to_goal": distance})
             total_vfe += vfe
             total_efe += efe
-            observations.append([1.0, 1.0] if at_goal else [0.2, 0.3])
+            observations.append(observation)
             agent.beliefs.update(gradient)
             beliefs.append(agent.beliefs.mean.tolist())
         logger.log_episode(
@@ -63,7 +68,7 @@ def _write_run(directory, *, episode_steps=(2,), done=False, num_rollouts=5, see
                 "steps": steps,
                 "done": done,
                 "observations": observations,
-                "preferred_observations": [[1.0, 1.0]] * steps,
+                "preferred_observations": [goal] * steps,
                 "actions": [action] * steps,
                 "beliefs": beliefs,
                 "total_vfe": total_vfe,
@@ -321,6 +326,7 @@ def test_demo_episode_step_caps(tmp_path, name, cap):
     directory = tmp_path / "output" / example.output_name
     episode = _episode_file(directory)
     oscillator = name == "custom_environment"
+    goal = (2.0, 2.0) if name == "epistemic_pragmatic_balance" else (1.0, 1.0)
     short = f"expected {cap} steps"
     if oscillator:
         short += "; early termination is not possible"
@@ -331,15 +337,12 @@ def test_demo_episode_step_caps(tmp_path, name, cap):
         (cap - 1, False, short if oscillator else f"{short} unless done"),
         (cap - 1, True, short if oscillator else None),
     ):
-        logger = _write_run(directory, episode_steps=(steps,), done=done)
-        if name == "epistemic_pragmatic_balance":
-            data = _read_episode(directory)
-            data["preferred_observations"] = [[2.0, 2.0]] * steps
-            logger.log_episode(0, data)
-        config = runner._read_config(logger.output_manager.get_path("config", "config.json"))
+        logger = _write_run(directory, episode_steps=(steps,), done=done, goal=goal)
+        settings = read_object(logger.output_manager.get_path("config", "config.json"))
         validator = runner._ArtifactValidator(tmp_path)
         validator.check(
-            episode, lambda path, config=config: runner._read_episode(path, config, example)
+            episode,
+            partial(runner._read_demo_episode, settings=settings, example=example),
         )
         assert validator.errors == (
             [] if reason is None else [f"{episode.relative_to(tmp_path)}: {reason}"]
@@ -486,11 +489,8 @@ def test_grid_stops_at_first_goal(tmp_path):
 def test_checkpoint_action_mean_matches_final_deterministic_action(tmp_path, name):
     example = replace(runner._EXAMPLES[name], plots=(), animations=(), max_steps=2)
     directory = tmp_path / "output" / example.output_name
-    logger = _write_run(directory)
-    if name == "epistemic_pragmatic_balance":
-        episode = _read_episode(directory)
-        episode["preferred_observations"] = [[2.0, 2.0]] * episode["steps"]
-        logger.log_episode(0, episode)
+    goal = (2.0, 2.0) if name == "epistemic_pragmatic_balance" else (1.0, 1.0)
+    _write_run(directory, goal=goal)
     validator = runner._ArtifactValidator(tmp_path)
     validator.experiment(directory, example)
     assert validator.errors == []
@@ -557,6 +557,14 @@ def test_comparative_artifacts(tmp_path):
 
     logger.log_episode(0, original)
     logger.metrics["distance_to_goal"] = distances
+    original_distance = distances[1]
+    distances[1] = 999.0
+    logger.save_metrics()
+    metrics_path = balanced.relative_to(tmp_path) / "logs/metrics.json"
+    assert _errors(tmp_path, example) == [
+        f"{metrics_path}: episode 0000 distance_to_goal disagrees with sweep observation at step 1"
+    ]
+    distances[1] = original_distance
     logger.save_metrics()
 
     exploration = directory / balance.balance_run_name(*balance.SWEEP_SETTINGS[0])
@@ -785,7 +793,7 @@ def test_isolated_child_imports_parent_project(tmp_path):
     ("source", "returncode", "error"),
     [
         ("raise SystemExit(7)\n", 7, "child exited with status 7"),
-        ("import time\ntime.sleep(60)\n", None, "child timed out after 1s"),
+        ("import time\nprint('started')\ntime.sleep(60)\n", None, "child timed out after 1s"),
     ],
 )
 def test_child_failures(tmp_path, source, returncode, error):
@@ -795,6 +803,8 @@ def test_child_failures(tmp_path, source, returncode, error):
     assert result["success"] is False
     assert result["returncode"] == returncode
     assert result["errors"] == [error]
+    if returncode is None:
+        assert Path(result["log"]).read_text(encoding="utf-8") == "started\n"
 
 
 def test_existing_output_root_is_not_reused(tmp_path):
@@ -804,3 +814,234 @@ def test_existing_output_root_is_not_reused(tmp_path):
         runner.main(["--output-root", str(tmp_path), "--example", "complete_analysis_demo"])
     assert error.value.code != 0
     assert report.read_text(encoding="utf-8") == "saved report\n"
+
+
+_COLLECTION_EXAMPLE = "complete_analysis_demo"
+_COLLECTION_OUTPUT = Path(_COLLECTION_EXAMPLE) / "output/complete_analysis"
+_COLLECTION_EXTRA = _COLLECTION_OUTPUT / "logs/extra.bin"
+
+
+@pytest.fixture(scope="module")
+def moved_demo_collection(tmp_path_factory):
+    workspace = tmp_path_factory.mktemp("collection")
+    storage = workspace / "storage"
+    storage.mkdir()
+    parent_link = workspace / "linked-parent"
+    parent_link.symlink_to(storage, target_is_directory=True)
+    producer = parent_link / "producer"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("MPLCONFIGDIR", str(workspace / "matplotlib"))
+        assert runner.main(["--example", _COLLECTION_EXAMPLE, "--output-root", str(producer)]) == 0
+    return producer.rename(storage / "moved"), producer
+
+
+def _declare_extra_output(root):
+    extra = root / _COLLECTION_EXTRA
+    extra.write_bytes(b"\x00\xff")
+    manifest = root / "report.json"
+    report = read_object(manifest)
+    report["results"][_COLLECTION_EXAMPLE]["artifacts"].append(
+        extra.relative_to(root / _COLLECTION_EXAMPLE).as_posix()
+    )
+    manifest.write_text(json.dumps(report), encoding="utf-8")
+    return extra
+
+
+def _collection_snapshot(root):
+    snapshot = {}
+    for path in root.rglob("*"):
+        state = path.stat()
+        snapshot[path.relative_to(root)] = (state.st_ino, state.st_size, state.st_mtime_ns)
+    return snapshot
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_moved_demo_collection(moved_demo_collection, tmp_path, capsys, legacy):
+    moved, producer = moved_demo_collection
+    root = copytree(moved, tmp_path / "legacy") if legacy else moved
+    manifest = root / "report.json"
+    report = read_object(manifest)
+    result = report["results"][_COLLECTION_EXAMPLE]
+    assert result["work_dir"] == str(producer / _COLLECTION_EXAMPLE)
+    assert result["log"] == str(producer / _COLLECTION_EXAMPLE / "process.log")
+    assert not producer.exists()
+    assert result["relative_work_dir"] == _COLLECTION_EXAMPLE
+    assert result["relative_log"] == f"{_COLLECTION_EXAMPLE}/process.log"
+    text = (root / "report.txt").read_text(encoding="utf-8")
+    assert f"  Child log: {_COLLECTION_EXAMPLE}/process.log\n" in text
+    assert str(producer) not in text
+    if legacy:
+        del result["relative_work_dir"], result["relative_log"]
+        manifest.write_text(json.dumps(report), encoding="utf-8")
+
+    before = _collection_snapshot(root)
+    assert runner.main(["--verify-root", str(root)]) == 0
+    captured = capsys.readouterr()
+    assert "Verified 1 example" in captured.out
+    assert captured.err == ""
+    assert _collection_snapshot(root) == before
+    assert not producer.exists()
+
+
+def test_verify_checks_current_artifacts_against_report(moved_demo_collection, tmp_path, capsys):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    metrics = root / _COLLECTION_OUTPUT / "logs/metrics.json"
+    record = read_object(metrics)
+    metrics.write_text(json.dumps({**record, "custom": []}), encoding="utf-8")
+    assert runner.main(["--verify-root", str(root)]) == 1
+    assert "logs/metrics.json: custom must be a JSON object" in capsys.readouterr().err
+
+    metrics.unlink()
+    assert runner.main(["--verify-root", str(root)]) == 1
+    errors = capsys.readouterr().err
+    assert "logs/metrics.json: missing" in errors
+    assert (
+        "missing artifact listed in report.json: 'output/complete_analysis/logs/metrics.json'"
+        in errors
+    )
+
+    metrics.write_text(json.dumps(record), encoding="utf-8")
+    (metrics.parent / "undeclared.json").write_text("{}", encoding="utf-8")
+    assert runner.main(["--verify-root", str(root)]) == 1
+    assert (
+        "artifact not listed in report.json: 'output/complete_analysis/logs/undeclared.json'"
+        in capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_verify_rejects_symlinked_report_plot(moved_demo_collection, tmp_path, capsys, broken):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    plot = root / _COLLECTION_OUTPUT / "visualizations/free_energy.png"
+    external = tmp_path / "outside.png"
+    if broken:
+        plot.unlink()
+    else:
+        plot.rename(external)
+    plot.symlink_to(external)
+
+    assert runner.main(["--verify-root", str(root)]) == 1
+    errors = capsys.readouterr().err
+    assert "free_energy.png: symbolic links are not allowed" in errors
+    assert "visualizations/analysis_report.html:" in errors
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        Path("report.json"),
+        Path(_COLLECTION_EXAMPLE) / "process.log",
+        _COLLECTION_OUTPUT / "visualizations/free_energy.png",
+        _COLLECTION_EXTRA,
+    ],
+)
+def test_verify_rejects_hard_linked_evidence(moved_demo_collection, tmp_path, capsys, artifact):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    if artifact == _COLLECTION_EXTRA:
+        _declare_extra_output(root)
+    (tmp_path / "outside").hardlink_to(root / artifact)
+
+    assert runner.main(["--verify-root", str(root)]) == 1
+    errors = capsys.readouterr().err
+    assert re.search(rf"{re.escape(artifact.as_posix())}: .*hard[- ]link", errors)
+    if artifact.name == "free_energy.png":
+        assert "visualizations/analysis_report.html:" in errors
+
+
+def test_verify_requires_readable_extra_output(moved_demo_collection, tmp_path, capsys):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    extra = _declare_extra_output(root)
+    assert runner.main(["--verify-root", str(root)]) == 0
+    capsys.readouterr()
+
+    mode = extra.stat().st_mode
+    extra.chmod(0)
+    try:
+        try:
+            with extra.open("rb") as file:
+                file.read(1)
+        except PermissionError as error:
+            expected = f"{_COLLECTION_EXTRA}: {error}"
+        else:
+            pytest.skip("current user can read mode-000 files")
+        assert runner.main(["--verify-root", str(root)]) == 1
+        assert expected in capsys.readouterr().err
+    finally:
+        extra.chmod(mode)
+
+
+def test_verify_accepts_symlinked_collection_parent(moved_demo_collection):
+    moved, producer = moved_demo_collection
+    assert runner.main(["--verify-root", str(producer.with_name(moved.name))]) == 0
+
+
+def test_verify_accepts_relative_collection_from_sibling(moved_demo_collection, monkeypatch):
+    moved, _ = moved_demo_collection
+    sibling = moved.parent / "sibling"
+    sibling.mkdir()
+    monkeypatch.chdir(sibling)
+    assert runner.main(["--verify-root", f"../{moved.name}"]) == 0
+
+
+def test_verify_rejects_symlinked_collection_root(moved_demo_collection, tmp_path, capsys):
+    moved, _ = moved_demo_collection
+    root_link = tmp_path / "linked-collection"
+    root_link.symlink_to(moved, target_is_directory=True)
+    assert runner.main(["--verify-root", str(root_link)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    _, report_context, diagnostic = captured.err.partition("report.json: ")
+    assert report_context
+    assert str(root_link) in diagnostic
+    reason = diagnostic.replace(str(root_link), "")
+    assert "link" in reason and "not allowed" in reason
+
+
+@pytest.mark.parametrize(
+    ("result_changes", "report_changes", "reason"),
+    [
+        ({"artifacts": [{"path": "metrics.json"}]}, {}, "artifacts must be a list of strings"),
+        ({"relative_log": "../process.log"}, {}, "relative_log must equal"),
+        ({"returncode": False}, {}, "returncode must be 0"),
+        (
+            {"success": False, "returncode": 7, "errors": ["child exited with status 7"]},
+            {"successful": 0, "failed": 1},
+            "success must be true",
+        ),
+        ({}, {"total_examples": 2}, "total_examples must equal 1"),
+    ],
+)
+def test_verify_rejects_invalid_manifest(
+    moved_demo_collection, tmp_path, capsys, result_changes, report_changes, reason
+):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    manifest = root / "report.json"
+    report = read_object(manifest)
+    report["results"][_COLLECTION_EXAMPLE].update(result_changes)
+    report.update(report_changes)
+    manifest.write_text(json.dumps(report), encoding="utf-8")
+
+    assert runner.main(["--verify-root", str(root)]) == 1
+    assert reason in capsys.readouterr().err
+
+
+def test_verify_checks_declared_and_present_collection_members(
+    moved_demo_collection, tmp_path, capsys
+):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    (root / "gridworld_exploration").mkdir()
+    (root / _COLLECTION_EXAMPLE / "process.log").unlink()
+    assert runner.main(["--verify-root", str(root)]) == 1
+    errors = capsys.readouterr().err
+    assert "gridworld_exploration: directory is not included in report.json results" in errors
+    assert f"{_COLLECTION_EXAMPLE}/process.log: missing" in errors
+
+
+@pytest.mark.parametrize("option", ["--example", "--output-root"])
+def test_verify_root_is_exclusive(tmp_path, option):
+    fresh = tmp_path / "fresh"
+    value = _COLLECTION_EXAMPLE if option == "--example" else str(fresh)
+    with pytest.raises(SystemExit) as error:
+        runner.main(["--verify-root", str(tmp_path), option, value])
+    assert error.value.code == 2
+    assert not fresh.exists()
