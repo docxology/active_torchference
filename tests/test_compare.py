@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import OrderedDict
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -310,6 +311,48 @@ def test_compare_equal_parameter_and_plain_tensor(tmp_path, capsys, short_pair):
         assert status == 0, streams.err
         assert streams.err == ""
         assert json.loads(streams.out)["verified"] is True
+    _assert_comparison(tmp_path, capsys, left, right)
+
+
+@pytest.mark.parametrize(
+    ("left_key", "right_key", "pointer_key"),
+    [
+        pytest.param(True, 1, "1", id="bool-int"),
+        pytest.param(1, 1.0, "1", id="int-float"),
+        pytest.param(("flag", True), ("flag", 1), "('flag', 1)", id="tuple-members"),
+        pytest.param(((1,), 2), ((1, 2),), "((1, 2),)", id="tuple-boundaries"),
+        pytest.param(("flag", True), ("flag", True), None, id="equal-typed-keys"),
+    ],
+)
+def test_compare_checkpoint_mapping_key_types(
+    tmp_path, capsys, short_pair, left_key, right_key, pointer_key
+):
+    left, right = short_pair
+    for source, mapping in (
+        (left, {left_key: "on", "other": "unchanged"}),
+        (right, OrderedDict([("other", "unchanged"), (right_key, "on")])),
+    ):
+        path = source / _FINAL
+        state = _load_checkpoint(path)
+        state["additional_state"] = {"mapping/~": [mapping]}
+        torch.save(state, path)
+
+    pointer = None if pointer_key is None else f"/additional_state/mapping~1~0/0/{pointer_key}"
+    artifact = None if pointer is None else _FINAL
+    _assert_comparison(tmp_path, capsys, left, right, artifact=artifact, pointer=pointer)
+
+
+def test_compare_checkpoint_deep_tuple_keys(tmp_path, capsys, short_pair):
+    left, right = short_pair
+    for source in (left, right):
+        key = True
+        for _ in range(600):
+            key = (key,)
+        path = source / _FINAL
+        state = _load_checkpoint(path)
+        state["additional_state"] = {key: "on"}
+        torch.save(state, path)
+
     _assert_comparison(tmp_path, capsys, left, right)
 
 
