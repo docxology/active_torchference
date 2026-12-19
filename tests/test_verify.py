@@ -113,9 +113,11 @@ def _assert_summary(source, original, capsys):
     return summary
 
 
-def _assert_invalid(source, path, capsys, *, command="--verify", expected_status=1):
-    before = _snapshot(source.parent)
-    with chdir(source.parent), torch.random.fork_rng(devices=[]):
+def _assert_invalid(source, path, capsys, *, command="--verify", expected_status=1, workdir=None):
+    if workdir is None:
+        workdir = source.parent
+    before = _snapshot(workdir)
+    with chdir(workdir), torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(101)
         rng_before = torch.get_rng_state()
         status = _exit_code([command, str(source)])
@@ -125,7 +127,7 @@ def _assert_invalid(source, path, capsys, *, command="--verify", expected_status
     assert not streams.out
     assert str(path) in streams.err
     assert "Traceback" not in streams.err
-    assert _snapshot(source.parent) == before
+    assert _snapshot(workdir) == before
     return streams.err
 
 
@@ -245,6 +247,11 @@ def oscillator_evidence(tmp_path, oscillator_run):
     return copytree(oscillator_run, tmp_path.resolve() / "evidence")
 
 
+@pytest.fixture(scope="module")
+def short_oscillator_run(tmp_path_factory):
+    return _generate(tmp_path_factory.mktemp("verify-short-oscillator"), "oscillator")
+
+
 @pytest.mark.parametrize("problem", ["movement", "coordinate", "padding", "distance"])
 def test_verify_rejects_impossible_grid_records(tmp_path, capsys, padded_grid_run, problem):
     source = copytree(padded_grid_run[0], tmp_path.resolve() / "evidence")
@@ -310,9 +317,37 @@ def test_verify_bounds_continuous_distance_changes(tmp_path, capsys, stationary)
         action = episode["actions"][1]
         action[-1] = 100.0  # The fourth coordinate is not applied in this environment.
         _write_json(episode_path, episode)
+        _assert_summary(source, original, capsys)
         distances[1] = distances[0] + 0.1 * math.hypot(*action[:3]) + 1.0
     _write_json(path, metrics)
-    assert f"{Path(_FIRST).name} step 1" in _assert_invalid(source, path, capsys)
+    stderr = _assert_invalid(source, path, capsys)
+    assert f"{Path(_FIRST).name} step 1" in stderr
+    assert "more than allowed by movement norm" in stderr
+
+
+@pytest.mark.parametrize("next_distance", [0.375, 0.25], ids=["unequal-radii", "equal-radii"])
+def test_verify_rejects_continuous_movement_exceeding_both_radii(tmp_path, capsys, next_distance):
+    source, _ = _generate(
+        tmp_path,
+        "continuous",
+        deterministic=True,
+        learning_rate_policy=0.0,
+        obs_dim=3,
+        action_dim=1,
+        dtype="float64",
+    )
+    episode_path = source / _FIRST
+    episode = _read_json(episode_path)
+    episode["actions"][1][0] = 10.0
+    _write_json(episode_path, episode)
+
+    path = source / _METRICS
+    metrics = _read_json(path)
+    metrics["distance_to_goal"] = [0.25, next_distance, next_distance]
+    _write_json(path, metrics)
+    stderr = _assert_invalid(source, path, capsys)
+    assert f"{Path(_FIRST).name} step 1" in stderr
+    assert "exceeds the sum of consecutive distance_to_goal values" in stderr
 
 
 @pytest.mark.parametrize("problem", ["early-done", "phase", "distance"])
@@ -356,6 +391,41 @@ def test_verify_requires_timestep_resets(oscillator_evidence, capsys):
     _assert_invalid(source, path, capsys)
 
 
+@pytest.mark.parametrize("tail", ["missing", "extra"])
+def test_verify_requires_exact_timestep_count(oscillator_evidence, capsys, tail):
+    source = oscillator_evidence
+    path = source / _METRICS
+    metrics = _read_json(path)
+    # Keep the series lengths equal to one another, but not to the episodes.
+    for key in ("timesteps", "vfe", "efe", "distance_to_goal"):
+        if tail == "missing":
+            metrics[key].pop()
+        else:
+            metrics[key].append(metrics[key][-1])
+    _write_json(path, metrics)
+    assert "timesteps disagree with the sequence of episode lengths" in _assert_invalid(
+        source, path, capsys
+    )
+
+
+@pytest.mark.parametrize("tail", ["missing", "extra"])
+def test_verify_identifies_mismatched_timesteps(tmp_path, capsys, short_oscillator_run, tail):
+    saved, _ = short_oscillator_run
+    source = copytree(saved, tmp_path.resolve() / "evidence")
+    path = source / _METRICS
+    metrics = _read_json(path)
+    assert metrics["timesteps"] == [0, 1, 2]
+    if tail == "missing":
+        metrics["timesteps"].pop()
+    else:
+        metrics["timesteps"].append(3)
+    _write_json(path, metrics)
+
+    diagnostic = _assert_invalid(source, path, capsys)
+    assert "timesteps" in diagnostic
+    assert "vfe" not in diagnostic
+
+
 @pytest.mark.parametrize("problem", ["missing", "unexpected", "symbolic-link", "hard-link"])
 def test_verify_requires_exact_regular_episode_files(oscillator_evidence, capsys, problem):
     source = oscillator_evidence
@@ -372,6 +442,79 @@ def test_verify_requires_exact_regular_episode_files(oscillator_evidence, capsys
     else:
         (source.parent / "external-episode.json").hardlink_to(path)
     _assert_invalid(source, path, capsys)
+
+
+@pytest.mark.parametrize(("command", "expected_status"), [("--verify", 1), ("--replay", 2)])
+@pytest.mark.parametrize(
+    "suffix", ["", "data/..", "data/../data/.."], ids=["direct", "via-child", "via-child-twice"]
+)
+def test_cli_rejects_linked_saved_root(
+    tmp_path, capsys, short_oscillator_run, command, expected_status, suffix
+):
+    saved, _ = short_oscillator_run
+    root = tmp_path.resolve()
+    source = copytree(saved, root / "evidence")
+    alias = root / "alias"
+    alias.symlink_to(source, target_is_directory=True)
+    operand = alias / suffix
+
+    diagnostic = _assert_invalid(
+        operand, operand, capsys, command=command, expected_status=expected_status, workdir=root
+    )
+    assert "symlink is not allowed" in diagnostic
+    if suffix:
+        assert str(alias) in diagnostic.replace(str(operand), "")
+
+
+@pytest.mark.parametrize("command", ["--verify", "--replay"])
+@pytest.mark.parametrize(
+    "operand",
+    [
+        pytest.param("../evidence", id="leading-parent"),
+        pytest.param("../evidence/data/..", id="real-root-via-child"),
+        pytest.param("../../alias/../evidence/data/..", id="parent-alias-via-child"),
+        pytest.param("../canceled-alias/../evidence", id="canceled-alias"),
+        pytest.param("../canceled-alias/../evidence/data/..", id="canceled-alias-via-child"),
+    ],
+)
+def test_cli_accepts_saved_root_spellings(tmp_path, capsys, short_oscillator_run, command, operand):
+    saved, original = short_oscillator_run
+    root = tmp_path.resolve()
+    storage = root / "storage"
+    source = copytree(saved, storage / "evidence")
+    sibling = storage / "sibling"
+    sibling.mkdir()
+    # The parent of the alias's target is storage, not the alias's lexical parent.
+    (root / "alias").symlink_to(sibling, target_is_directory=True)
+    (storage / "canceled-alias").symlink_to(source, target_is_directory=True)
+
+    args = [command, operand]
+    inspected = root
+    output = root / "replay-output"
+    if command == "--replay":
+        output.mkdir()
+        args.extend(["--output-root", str(output)])
+        inspected = storage
+    before = _snapshot(inspected)
+    with chdir(sibling), torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(101)
+        rng_before = torch.get_rng_state()
+        status = _exit_code(args)
+        if command == "--verify":
+            assert torch.equal(torch.get_rng_state(), rng_before)
+
+    streams = capsys.readouterr()
+    assert status == 0, streams.err
+    assert streams.err == ""
+    summary = json.loads(streams.out)
+    assert summary["total_steps"] == original["total_steps"]
+    if command == "--verify":
+        assert summary["verified"] is True
+    else:
+        replay = Path(summary["experiment_dir"])
+        assert replay.is_relative_to(output)
+        assert (replay / _FIRST).is_file()
+    assert _snapshot(inspected) == before
 
 
 @pytest.mark.parametrize("artifact", [_CONFIG, _RUN])
@@ -475,6 +618,24 @@ def test_verify_checks_complete_state_at_final_periodic_save(
     torch.save(state, path)
     periodic = source / "checkpoints/episode_20_checkpoint.pt"
     assert str(periodic) in _assert_invalid(source, path, capsys)
+
+
+def test_verify_accepts_shared_references_at_final_periodic_save(
+    tmp_path, capsys, final_periodic_run
+):
+    original_path, original = final_periodic_run
+    source = copytree(original_path, tmp_path.resolve() / "evidence")
+    shared = {"samples": [1, 2]}
+    for artifact, children in (
+        (_FINAL, [shared, shared]),
+        ("checkpoints/episode_20_checkpoint.pt", [{"samples": [1, 2]}, {"samples": [1, 2]}]),
+    ):
+        path = source / artifact
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        state["additional_state"] = children
+        torch.save(state, path)
+
+    _assert_summary(source, original, capsys)
 
 
 def test_verify_checks_final_deterministic_action_against_checkpoint(oscillator_evidence, capsys):

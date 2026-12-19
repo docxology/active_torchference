@@ -196,15 +196,24 @@ def test_efe_cubature_predicts_population_moments_across_horizon():
 
 
 @pytest.mark.parametrize(
-    ("offset", "scale", "precision", "epistemic_weight", "expected_score", "expected_goal_grad"),
+    (
+        "dtype",
+        "offset",
+        "scale",
+        "precision",
+        "epistemic_weight",
+        "expected_score",
+        "expected_goal_grad",
+    ),
     [
-        (0.0, 512.0, 2.0**-8, 1.0, 128.0 - 0.5 * math.log(257.0), -1.0),
-        (1.0, 2.0**-10, 2.0**20, 0.0, 0.125, -512.0),
+        (torch.float16, 0.0, 512.0, 2.0**-8, 1.0, 128.0 - 0.5 * math.log(257.0), -1.0),
+        (torch.float16, 1.0, 2.0**-10, 2.0**20, 0.0, 0.125, -512.0),
+        (torch.bfloat16, 1.0, 2.0**-7, 2.0**14, 0.0, 0.125, -64.0),
     ],
-    ids=["large-observations", "mean-between-half-values"],
+    ids=["large-observations", "mean-between-float16-values", "mean-between-bfloat16-values"],
 )
-def test_half_efe_scores_cubature_moments_in_working_precision(
-    offset, scale, precision, epistemic_weight, expected_score, expected_goal_grad
+def test_low_precision_efe_scores_cubature_moments_in_working_precision(
+    dtype, offset, scale, precision, epistemic_weight, expected_score, expected_goal_grad
 ):
     with torch.random.fork_rng(devices=[]):
         config = Config(
@@ -215,7 +224,7 @@ def test_half_efe_scores_cubature_moments_in_working_precision(
             horizon=1,
             precision_obs=precision,
             epistemic_weight=epistemic_weight,
-            dtype=torch.float16,
+            dtype=dtype,
             device="cpu",
             seed=42,
         )
@@ -238,8 +247,8 @@ def test_half_efe_scores_cubature_moments_in_working_precision(
         )
 
     # The ±1 points yield observations offset + scale and offset. The
-    # predictive mean is offset + scale / 2, even if that mean rounds in half.
-    expected = torch.full((config.num_rollouts,), expected_score, dtype=config.dtype)
+    # predictive mean is offset + scale / 2, even if that mean rounds in storage.
+    expected = torch.full((config.num_rollouts,), expected_score, dtype=torch.float32)
     torch.testing.assert_close(total, expected)
     torch.testing.assert_close(per_timestep, expected.unsqueeze(0))
     torch.testing.assert_close(
@@ -248,6 +257,76 @@ def test_half_efe_scores_cubature_moments_in_working_precision(
     )
     (goal_grad,) = torch.autograd.grad(total.mean(), goal)
     torch.testing.assert_close(goal_grad, torch.full_like(goal, expected_goal_grad))
+
+
+@pytest.mark.parametrize(
+    ("goal_dtype", "score_dtype"),
+    [(torch.float16, torch.float32), (torch.float64, torch.float64)],
+    ids=["half-goal", "double-goal"],
+)
+def test_half_efe_cancels_out_of_range_timestep_costs(goal_dtype, score_dtype):
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            num_rollouts=2,
+            horizon=2,
+            precision_obs=1.0,
+            pragmatic_weight=1.0,
+            epistemic_weight=16_000.0,
+            dtype=torch.float16,
+            seed=42,
+        )
+        transition = TransitionModel(config)
+        transition.transition_net = torch.nn.Linear(2, 1, bias=False, dtype=config.dtype)
+        calculator = ExpectedFreeEnergy(
+            precision_obs=config.precision_obs,
+            pragmatic_weight=config.pragmatic_weight,
+            epistemic_weight=config.epistemic_weight,
+        )
+        evaluator = PolicyEvaluator(config, transition, torch.nn.Identity(), calculator)
+        with torch.no_grad():
+            transition.transition_net.weight.fill_(1.0)
+            evaluator.action_mean.fill_(550.0)
+            evaluator.action_log_std.fill_(-20.0)
+
+        total, per_timestep, diagnostics = evaluator.evaluate_policy(
+            torch.zeros(1, dtype=config.dtype),
+            torch.full((1,), 128.0, dtype=config.dtype),
+            torch.full((1,), 550.0, dtype=goal_dtype),
+        )
+
+    # The predicted means are 550 and 1100, both with standard deviation 128.
+    # The two costs exceed the half range in opposite directions but sum to about -4016.
+    information = 0.5 * math.log1p(128.0**2)
+    pragmatic = torch.tensor([0.0, -0.5 * 550.0**2], dtype=torch.float64)
+    costs = -(16_000.0 * information + pragmatic)
+    atol = 0.02 if score_dtype == torch.float32 else 1e-8
+    torch.testing.assert_close(
+        per_timestep, costs[:, None].to(score_dtype).expand_as(per_timestep), rtol=0, atol=atol
+    )
+    expected_total = costs.sum().to(score_dtype)
+    torch.testing.assert_close(total, expected_total.expand(config.num_rollouts), rtol=0, atol=atol)
+    torch.testing.assert_close(diagnostics["mean_efe"], expected_total, rtol=0, atol=atol)
+    torch.testing.assert_close(
+        torch.stack([step["pragmatic"] for step in diagnostics["efe_components"]]),
+        pragmatic[:, None].to(score_dtype).expand_as(per_timestep),
+    )
+    torch.testing.assert_close(
+        torch.stack([step["epistemic"] for step in diagnostics["efe_components"]]),
+        torch.full_like(per_timestep, information),
+    )
+    torch.testing.assert_close(
+        diagnostics["predicted_observations"],
+        torch.full((config.num_rollouts, 1), 1100.0, dtype=config.dtype),
+    )
+    torch.testing.assert_close(
+        diagnostics["action_samples"],
+        torch.full((config.num_rollouts, 1), 550.0, dtype=config.dtype),
+    )
+    (mean_grad,) = torch.autograd.grad(total.mean(), evaluator.action_mean)
+    torch.testing.assert_close(mean_grad, torch.full_like(mean_grad, 1100.0))
 
 
 @pytest.mark.parametrize("spread_shape", [(), (1,), (2,)], ids=["scalar", "singleton", "vector"])
@@ -342,3 +421,168 @@ def test_efe_components_per_policy():
         assert components["epistemic"].shape == (config.num_rollouts,)
         assert components["pragmatic"].shape == (config.num_rollouts,)
         torch.testing.assert_close(components["efe"], per_timestep[time])
+
+
+@pytest.mark.parametrize(
+    ("goal_dtype", "calculator_dtype", "expected_dtype"),
+    [
+        (torch.float32, torch.float16, torch.float32),
+        (torch.float32, torch.float64, torch.float64),
+        (torch.float64, torch.float32, torch.float64),
+    ],
+    ids=["half-outputs", "double-outputs", "double-goal"],
+)
+def test_injected_efe_scores_use_at_least_working_precision(
+    goal_dtype, calculator_dtype, expected_dtype
+):
+    class FixedScore:
+        def compute(self, predicted_obs, predicted_obs_std, preferred_obs):
+            score = torch.full_like(predicted_obs[:, 0], 40_000.0, dtype=calculator_dtype)
+            return score, {
+                "efe": score,
+                "epistemic": torch.zeros_like(score),
+                "pragmatic": -score,
+            }
+
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            num_rollouts=2,
+            horizon=2,
+            dtype=torch.float16,
+            device="cpu",
+            seed=42,
+        )
+        evaluator = PolicyEvaluator(
+            config, TransitionModel(config), torch.nn.Identity(), FixedScore()
+        )
+        belief = torch.zeros(1, dtype=config.dtype)
+        total, per_timestep, info = evaluator.evaluate_policy(
+            belief, belief, torch.zeros(1, dtype=goal_dtype)
+        )
+
+    expected = torch.full((config.horizon, config.num_rollouts), 40_000.0, dtype=expected_dtype)
+    torch.testing.assert_close(per_timestep, expected)
+    torch.testing.assert_close(total, expected.sum(dim=0))
+    torch.testing.assert_close(
+        torch.stack([step["efe"] for step in info["efe_components"]]), expected
+    )
+
+
+def test_injected_efe_gathers_with_integer_goal():
+    class FeatureScorer:
+        def compute(self, predicted_obs, predicted_obs_std, preferred_obs):
+            # The singleton goal is broadcast across features; select one index per policy.
+            score = predicted_obs.gather(-1, preferred_obs[:, :1]).squeeze(-1)
+            return score, {"efe": score}
+
+    class FixedObservations(torch.nn.Module):
+        def forward(self, state):
+            return state.new_tensor([2.0, 5.0]).expand(state.shape[0], -1)
+
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=2,
+            action_dim=1,
+            num_rollouts=2,
+            horizon=2,
+            dtype=torch.float32,
+            device="cpu",
+            seed=42,
+        )
+        evaluator = PolicyEvaluator(
+            config, TransitionModel(config), FixedObservations(), FeatureScorer()
+        )
+        belief = torch.zeros(1, dtype=config.dtype)
+        total, per_timestep, _ = evaluator.evaluate_policy(
+            belief, belief, torch.tensor([1], dtype=torch.long)
+        )
+
+    expected = torch.full((config.horizon, config.num_rollouts), 5.0, dtype=config.dtype)
+    torch.testing.assert_close(per_timestep, expected)
+    torch.testing.assert_close(total, expected.sum(dim=0))
+
+
+def test_injected_efe_components_snapshot_each_timestep():
+    class ReusingScorer:
+        def __init__(self):
+            self.components = {}
+
+        def compute(self, predicted_obs, predicted_obs_std, preferred_obs):
+            score = predicted_obs.squeeze(-1)
+            self.components.update(
+                efe=score,
+                epistemic=score,
+                pragmatic=-2 * score,
+                details={"maximum": score.max(dim=0)},
+            )
+            return score, self.components
+
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            num_rollouts=2,
+            horizon=2,
+            dtype=torch.float16,
+            device="cpu",
+            seed=42,
+        )
+        transition = TransitionModel(config)
+        transition.transition_net = torch.nn.Linear(2, 1, dtype=config.dtype)
+        with torch.no_grad():
+            transition.transition_net.weight.copy_(torch.eye(1, 2, dtype=config.dtype))
+            transition.transition_net.bias.fill_(1.0)
+        evaluator = PolicyEvaluator(config, transition, torch.nn.Identity(), ReusingScorer())
+        belief = torch.zeros(1, dtype=config.dtype)
+        _, per_timestep, info = evaluator.evaluate_policy(belief, belief, belief.float())
+
+    expected = torch.tensor([[1.0, 1.0], [2.0, 2.0]])
+    torch.testing.assert_close(per_timestep, expected)
+    for time, components in enumerate(info["efe_components"]):
+        torch.testing.assert_close(components["efe"], expected[time])
+        torch.testing.assert_close(components["epistemic"], expected[time])
+        torch.testing.assert_close(components["pragmatic"], -2 * expected[time])
+        torch.testing.assert_close(components["details"]["maximum"].values, expected[time, 0])
+
+
+@pytest.mark.parametrize("goal_value", [0.0, 2.0**-14], ids=["cancellation", "nonzero-residual"])
+def test_half_goal_gradient_reduces_before_narrowing(goal_value):
+    class FixedObservations(torch.nn.Module):
+        def forward(self, state):
+            # Each of the three candidates has two identical cubature observations.
+            return state.new_tensor([[0.5], [-0.5], [0.0]]).repeat_interleave(2, dim=0)
+
+    with torch.random.fork_rng(devices=[]):
+        config = Config(
+            hidden_dim=1,
+            obs_dim=1,
+            action_dim=1,
+            num_rollouts=3,
+            horizon=1,
+            precision_obs=393_132.0,
+            dtype=torch.float16,
+            device="cpu",
+            seed=42,
+        )
+        evaluator = PolicyEvaluator(
+            config,
+            TransitionModel(config),
+            FixedObservations(),
+            ExpectedFreeEnergy(precision_obs=config.precision_obs),
+        )
+        goal = torch.full((1,), goal_value, dtype=config.dtype, requires_grad=True)
+        belief = torch.zeros_like(goal)
+        total, _, _ = evaluator.evaluate_policy(belief, belief, goal)
+
+    observations = torch.tensor([0.5, -0.5, 0.0])
+    torch.testing.assert_close(
+        total, (observations - goal_value).square() * (config.precision_obs / 2)
+    )
+    # The first two candidate contributions cancel before casting the goal gradient to half.
+    (gradient,) = torch.autograd.grad(total.mean(), goal)
+    torch.testing.assert_close(gradient, torch.full_like(goal, config.precision_obs * goal_value))

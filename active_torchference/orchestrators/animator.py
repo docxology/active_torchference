@@ -39,23 +39,58 @@ def _history_array(history, key, *, components=None, frames=None, required=False
     return data
 
 
-def _candidate_points(history, frames):
-    candidates = _candidate_series(history)
-    if candidates is None:
-        return None
-    if len(candidates) != frames:
-        raise ValueError(f"efe_per_policy must contain one entry per observation ({frames})")
+def _scale_scores(values, scale, out):
+    if values.dtype == object:
+        return np.divide(values, scale, out=out, dtype=scale.dtype, casting="unsafe")
+    dtype = np.result_type(values.dtype, scale.dtype)
+    return np.divide(values, scale, out=out, dtype=dtype)
 
+
+def _candidate_points(candidates, scale):
     # Store only observed scores. Candidate indices belong to individual steps,
     # not to policies that can be traced across the episode.
-    ends = np.cumsum([min(row.size, 10) for row in candidates])
+    ends = np.cumsum([row.size for row in candidates])
     points = np.empty((ends[-1], 2))
     start = 0
     for step, (row, end) in enumerate(zip(candidates, ends)):
         points[start:end, 0] = step
-        points[start:end, 1] = row[: end - start]
+        if scale is None:
+            points[start:end, 1] = row
+        else:
+            _scale_scores(row, scale, points[start:end, 1])
         start = end
     return points, ends
+
+
+def _efe_data(history, frames):
+    efe = _history_array(history, "efe", frames=frames, required=True)
+    candidates = _candidate_series(history)
+    if candidates is not None and len(candidates) != frames:
+        raise ValueError(f"efe_per_policy must contain one entry per observation ({frames})")
+
+    low, high = efe.min(), efe.max()
+    if efe.dtype == object:
+        # Object reductions can return Python scalars, such as ints wider than uint64.
+        low, high = (
+            value if isinstance(value, np.generic) else np.float64(value) for value in (low, high)
+        )
+    if candidates is not None:
+        low = min(min(row.min() for row in candidates), low)
+        high = max(max(row.max() for row in candidates), high)
+    scalar = np.result_type(low.dtype, high.dtype, np.float64).type
+    low, high = scalar(low), scalar(high)
+    magnitude = max(abs(low), abs(high))
+    scale = exponent = None
+    # Leave headroom for axis padding and tick arithmetic. Scale before storing
+    # offsets, since extended-precision scores may not fit in the float buffer.
+    if magnitude > 1e150 and np.isfinite(magnitude):
+        exponent = int(np.floor(np.log10(magnitude)))
+        scale = scalar(10) ** exponent
+        low, high = low / scale, high / scale
+        efe = _scale_scores(efe, scale, np.empty(efe.shape))
+
+    points = _candidate_points(candidates, scale) if candidates is not None else None
+    return efe, points, (low, high), exponent
 
 
 def _trajectory_data(history, goal):
@@ -78,11 +113,12 @@ def _padded_limits(low, high):
     return low - padding, high + padding
 
 
-def _series_limits(ax, frames, *series):
-    low = min(float(values.min()) for values in series)
-    high = max(float(values.max()) for values in series)
-    ax.set(xlim=(0, frames), ylim=_padded_limits(low, high))
-    ax.grid(True, alpha=0.3)
+def _series_limits(ax, frames, bounds=None):
+    ax.set_xlim(_padded_limits(0, frames - 1))
+    if bounds is not None:
+        low, high = bounds
+        ax.set_ylim(_padded_limits(float(low), float(high)))
+        ax.grid(True, alpha=0.3)
 
 
 def _trajectory_axes(ax, observations, goal):
@@ -102,9 +138,22 @@ def _trajectory_axes(ax, observations, goal):
     ax.set_aspect("equal", adjustable="box")
     (line,) = ax.plot([], [], "b-", linewidth=2, alpha=0.6, label="Observation history")
     (current,) = ax.plot([], [], "go", markersize=10, label="Current observation")
-    ax.legend()
     ax.grid(True, alpha=0.3)
     return line, current
+
+
+def _layout_trajectory(ax):
+    fig = ax.figure
+    # Reserve a strip outside all axes, independent of the equal-aspect box.
+    legend = ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0),
+        bbox_transform=fig.transFigure,
+        ncols=2,
+    )
+    legend.set_in_layout(False)
+    legend_top = fig.transFigure.inverted().transform_bbox(legend.get_window_extent()).ymax
+    fig.tight_layout(rect=(0, legend_top, 1, 1))
 
 
 def _update_trajectory(line, current, observations, frame):
@@ -206,6 +255,7 @@ class Animator:
             ax = fig.subplots()
             line, current = _trajectory_axes(ax, observations, goal)
             title = ax.set_title("Observation Trajectory", fontweight="bold")
+            _layout_trajectory(ax)
 
             def update(frame):
                 _update_trajectory(line, current, observations, frame)
@@ -233,7 +283,8 @@ class Animator:
             for i, ax in enumerate(axes):
                 (line,) = ax.plot([], [], linewidth=2, marker=".")
                 lines.append(line)
-                _series_limits(ax, frames, beliefs[:, i])
+                values = beliefs[:, i]
+                _series_limits(ax, frames, (values.min(), values.max()))
                 ax.set_ylabel(f"Belief Dim {i}")
             axes[-1].set_xlabel("Timestep")
             title = fig.suptitle("Belief States Evolution", fontweight="bold")
@@ -262,8 +313,7 @@ class Animator:
 
         frames = len(observations)
         vfe = _history_array(history, "vfe", frames=frames, required=True)
-        efe = _history_array(history, "efe", frames=frames, required=True)
-        candidates = _candidate_points(history, frames)
+        efe, candidates, score_bounds, score_exponent = _efe_data(history, frames)
         beliefs = _history_array(history, "beliefs", components=1, frames=frames)
 
         with _animation_figure((10, 6), for_export=path is not None) as fig:
@@ -272,18 +322,19 @@ class Animator:
             trajectory_ax.set_title("Observation Trajectory", fontweight="bold")
 
             (vfe_line,) = vfe_ax.plot([], [], "b-", linewidth=2, marker=".")
-            _series_limits(vfe_ax, frames, vfe)
+            _series_limits(vfe_ax, frames, (vfe.min(), vfe.max()))
             vfe_ax.set_title("Variational Free Energy", fontweight="bold")
             series = [(vfe_line, vfe)]
 
             if candidates is not None:
                 points, ends = candidates
                 dots = efe_ax.scatter([], [], s=16, alpha=0.6, label="Candidate scores")
-                _series_limits(efe_ax, frames, points[:, 1], efe)
                 efe_ax.set_title("Candidate Expected Free Energy", fontweight="bold")
             else:
-                _series_limits(efe_ax, frames, efe)
                 efe_ax.set_title("Mean Candidate Expected Free Energy", fontweight="bold")
+            _series_limits(efe_ax, frames, score_bounds)
+            if score_exponent is not None:
+                efe_ax.set_ylabel(f"Score (× 1e{score_exponent})")
             (efe_line,) = efe_ax.plot([], [], "r-", linewidth=2, marker=".", label="Candidate mean")
             if candidates is not None:
                 efe_ax.legend(fontsize=8)
@@ -295,12 +346,14 @@ class Animator:
                 for i, values in enumerate(displayed.T):
                     (line,) = belief_ax.plot([], [], linewidth=2, marker=".", label=f"Dim {i}")
                     series.append((line, values))
-                _series_limits(belief_ax, frames, displayed)
+                _series_limits(belief_ax, frames, (displayed.min(), displayed.max()))
                 belief_ax.legend()
+            else:
+                _series_limits(belief_ax, frames)
             for ax in (vfe_ax, efe_ax, belief_ax):
                 ax.set_xlabel("Timestep")
             title = fig.suptitle("Active Inference Episode", fontweight="bold")
-            fig.tight_layout()
+            _layout_trajectory(trajectory_ax)
 
             def update(frame):
                 _update_trajectory(trajectory, current, observations, frame)

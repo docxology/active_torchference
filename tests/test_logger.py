@@ -7,12 +7,108 @@ import pytest
 import torch
 
 from active_torchference import ActiveInferenceAgent, Config, OutputManager
+from active_torchference.environment import OscillatorEnvironment
 from active_torchference.orchestrators import Logger
+from active_torchference.orchestrators.runner import ExperimentRunner
 
 
 @pytest.fixture
 def logger(tmp_path):
     return Logger(output_manager=OutputManager(tmp_path, "trial"))
+
+
+@pytest.fixture
+def runner_factory(tmp_path):
+    def create():
+        config = Config(
+            hidden_dim=2,
+            num_belief_iterations=1,
+            num_policy_iterations=1,
+            num_rollouts=2,
+            horizon=1,
+        )
+        agent = ActiveInferenceAgent(config)
+        environment = OscillatorEnvironment(config, frequency=0.5, noise_std=0.0)
+        return ExperimentRunner(agent, environment, Logger(OutputManager(tmp_path, "trial")))
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        yield create
+
+
+def _artifact_names(directory):
+    return {
+        path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("operation", ["run", "evaluate", "save_metrics", "save_run_metadata"])
+def test_reopened_metadata_only_run_is_preserved(runner_factory, tmp_path, operation):
+    previous = runner_factory()
+    original = previous.logger.output_manager.experiment_dir
+    previous.logger.save_run_metadata({"environment": "oscillator", "episodes": 9})
+    original_metadata = original / "metadata" / "run.json"
+    original_bytes = original_metadata.read_bytes()
+
+    runner = runner_factory()
+    logger = runner.logger
+    if operation in ("run", "evaluate"):
+        getattr(runner, operation)(num_episodes=1, max_steps_per_episode=1, verbose=False)
+        expected_artifacts = {
+            "checkpoints/final_checkpoint.pt",
+            "config/config.json",
+            "data/episode_0000.json",
+            "logs/metrics.json",
+        }
+    else:
+        runner.run_episode(max_steps=1, deterministic=True)
+        assert set(tmp_path.iterdir()) == {original}
+        if operation == "save_metrics":
+            logger.save_metrics()
+            expected_artifacts = {"logs/metrics.json"}
+        else:
+            logger.save_run_metadata({"episodes": 1})
+            expected_artifacts = {"metadata/run.json"}
+
+    current = logger.output_manager.experiment_dir
+    assert current != original
+    assert set(tmp_path.iterdir()) == {original, current}
+    assert _artifact_names(original) == {"metadata/run.json"}
+    assert original_metadata.read_bytes() == original_bytes
+    assert _artifact_names(current) == expected_artifacts
+    if operation == "save_run_metadata":
+        assert json.loads((current / "metadata" / "run.json").read_bytes()) == {"episodes": 1}
+    else:
+        assert json.loads((current / "logs" / "metrics.json").read_bytes())["timesteps"] == [0]
+
+
+def test_explicit_metadata_preparation_and_postprocessing_use_the_same_run(runner_factory):
+    previous = runner_factory()
+    previous.logger.save_run_metadata({"episodes": 9})
+    original = previous.logger.output_manager.experiment_dir
+    original_metadata = original / "metadata" / "run.json"
+    original_bytes = original_metadata.read_bytes()
+
+    runner = runner_factory()
+    logger = runner.logger
+    logger.save_run_metadata({"episodes": 2})
+    prepared = logger.output_manager.experiment_dir
+    assert prepared != original
+
+    logger.save_run_metadata({"episodes": 1})
+    prepared_metadata = prepared / "metadata" / "run.json"
+    prepared_bytes = prepared_metadata.read_bytes()
+    assert json.loads(prepared_bytes) == {"episodes": 1}
+    runner.run_episode(max_steps=1, deterministic=True)
+    runner.run(num_episodes=1, max_steps_per_episode=1, deterministic=True, verbose=False)
+
+    assert logger.output_manager.experiment_dir == prepared
+    assert prepared_metadata.read_bytes() == prepared_bytes
+    logger.save_run_metadata({"episodes": 1, "reviewed": True})
+    assert logger.output_manager.experiment_dir == prepared
+    assert json.loads(prepared_metadata.read_bytes()) == {"episodes": 1, "reviewed": True}
+    assert _artifact_names(original) == {"metadata/run.json"}
+    assert original_metadata.read_bytes() == original_bytes
 
 
 def test_legacy_logger_writes_to_unified_layout(tmp_path):

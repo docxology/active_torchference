@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from active_torchference.agent import ActiveInferenceAgent
 from active_torchference.config import Config
 from active_torchference.beliefs import BeliefState, GenerativeModel
 
@@ -61,6 +62,47 @@ def test_belief_state_update():
     assert torch.allclose(beliefs.mean, expected_mean)
 
 
+@pytest.mark.parametrize(
+    ("grad_mean", "grad_log_std"),
+    [
+        pytest.param((65504.0, 1.0), (0.25, 0.5), id="mean-overflow"),
+        pytest.param((1.0, 2.0), (65504.0, 1.0), id="log-std-overflow"),
+        pytest.param((1.0, 2.0), (-10.0, 1.0), id="std-overflow"),
+        pytest.param((1.0, 2.0), (10.0, 1.0), id="std-underflow"),
+    ],
+)
+def test_belief_state_rejects_invalid_updates_and_recovers(grad_mean, grad_log_std):
+    dtype = torch.float16
+    beliefs = BeliefState(Config(hidden_dim=2, dtype=dtype))
+    mean, log_std = beliefs.mean, beliefs.log_std
+    (mean.sum() + 3 * log_std.sum()).backward()
+    mean_grad, log_std_grad = mean.grad, log_std.grad
+
+    # The inputs are finite float32 gradients, but the candidate parameters or
+    # decoded spread cannot be represented as a valid float16 Gaussian.
+    gradients = (
+        torch.tensor(grad_mean, dtype=torch.float32),
+        torch.tensor(grad_log_std, dtype=torch.float32),
+    )
+    with pytest.raises(FloatingPointError, match="belief update"):
+        beliefs.update(gradients, learning_rate=2.0)
+
+    assert beliefs.mean is mean and beliefs.log_std is log_std
+    torch.testing.assert_close(mean, torch.zeros(2, dtype=dtype))
+    torch.testing.assert_close(log_std, torch.zeros(2, dtype=dtype))
+
+    beliefs.update((torch.tensor([2.0, -4.0]), torch.tensor([-1.0, 2.0])), learning_rate=0.25)
+
+    assert beliefs.mean is mean and beliefs.log_std is log_std
+    assert mean.is_leaf and mean.requires_grad
+    assert log_std.is_leaf and log_std.requires_grad
+    assert mean.grad is mean_grad and log_std.grad is log_std_grad
+    torch.testing.assert_close(mean_grad, torch.ones(2, dtype=dtype))
+    torch.testing.assert_close(log_std_grad, torch.full((2,), 3.0, dtype=dtype))
+    torch.testing.assert_close(mean, torch.tensor([-0.5, 1.0], dtype=dtype))
+    torch.testing.assert_close(log_std, torch.tensor([0.25, -0.5], dtype=dtype))
+
+
 def test_belief_state_reset():
     """Test belief state reset."""
     config = Config()
@@ -103,6 +145,8 @@ def test_belief_state_copies_prior_inputs():
         ([1.0], [0.5, 1.5], "prior mean"),
         ([1.0, -2.0], [[0.5, 1.5]], "prior std"),
         ([float("nan"), -2.0], [0.5, 1.5], "prior mean"),
+        ([1.0 + 2.0j, -2.0], [0.5, 1.5], "prior mean"),
+        ([1.0, -2.0], [0.5 + 2.0j, 1.5], "prior std"),
         ([1.0, -2.0], [0.0, 1.5], "prior std"),
         ([1.0, -2.0], [-1.0, 1.5], "prior std"),
         ([1.0, -2.0], [float("nan"), 1.5], "prior std"),
@@ -117,6 +161,38 @@ def test_belief_state_rejects_invalid_priors_without_changing_them(mean, std, fi
         beliefs.set_prior(torch.tensor(mean), torch.tensor(std))
 
     assert beliefs.to_dict() == before
+
+
+def test_belief_prior_log_overflow_preserves_reset_and_checkpoint(tmp_path):
+    dtype = torch.float16
+    config = Config(hidden_dim=2, dtype=dtype)
+    with torch.random.fork_rng(devices=[]):
+        agent = ActiveInferenceAgent(config)
+        restored = ActiveInferenceAgent(config)
+    beliefs = agent.beliefs
+    old_mean = torch.tensor([1.0, -2.0], dtype=dtype)
+    old_std = torch.tensor([0.5, 2.0], dtype=dtype)
+    beliefs.set_prior(old_mean, old_std)
+
+    new_mean = torch.tensor([3.0, 4.0], dtype=dtype)
+    overflowing_std = torch.tensor([torch.finfo(dtype).max, 1.0], dtype=dtype)
+    with pytest.raises(ValueError, match="prior std"):
+        beliefs.set_prior(new_mean, overflowing_std)
+
+    beliefs.reset()
+    torch.testing.assert_close(beliefs.mean, old_mean)
+    torch.testing.assert_close(beliefs.std, old_std)
+
+    new_std = torch.tensor([1.0, 0.25], dtype=dtype)
+    beliefs.set_prior(new_mean, new_std)
+    checkpoint = tmp_path / "agent.pt"
+    torch.save(agent.save_state(), checkpoint)
+    restored.load_state(torch.load(checkpoint, weights_only=True))
+    # The checkpoint also contains the old live posterior; reset must use the restored prior.
+    torch.testing.assert_close(restored.beliefs.mean, old_mean)
+    restored.reset()
+    torch.testing.assert_close(restored.beliefs.mean, new_mean)
+    torch.testing.assert_close(restored.beliefs.std, new_std)
 
 
 def test_belief_state_detach():

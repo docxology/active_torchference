@@ -39,11 +39,51 @@ a diagnostic on stderr and nothing on stdout. Misuse, including adding
 any option other than `--help` to `--verify`, exits `2`.
 
 Checkpoints are loaded on CPU without requiring the original accelerator.
+Verification does not retain the full run's trajectories in memory.
 Only inspect trusted PyTorch artifacts. These checks establish internal
 consistency, not where the data came from or whether rerunning will
 produce the same result. `--replay` instead reads just the config and run
 metadata (with the same link restrictions) and starts a new experiment;
 `--config` reuses agent settings while letting you choose the runner options.
+
+## Compare CLI evidence
+
+[`active-torchference --compare LEFT RIGHT`](QUICKSTART.md#compare-two-saved-runs)
+uses the same verification checks and file/link restrictions as `--verify`
+on both runs, even if it has already found a difference. Compare only trusted
+PyTorch artifacts: checkpoints are read on CPU, regardless of the recorded
+device. The command does not rerun experiments, change RNG state, write
+files, or generate plots.
+
+Comparison visits the resolved config (including `extra`), run options,
+metrics, then episodes in numeric order (including every belief and sample),
+with each periodic checkpoint immediately after its episode and the final
+checkpoint last. Scalar types and values must match; lists must have the
+same order and length. In metrics and episode JSON, numbers compare as exact
+decimal values: `0.1250` equals `1.25e-1` but differs from
+`0.12500000000000000001`, and an integer differs from a floating-point number
+even at the same value. Checkpoint tensors must match in shape, stored dtype,
+and exact values. Run location, JSON formatting, file bytes, tensor
+identities, and unrelated files do not affect equality.
+Equal evidence does not establish provenance or guarantee that a future
+replay will reproduce it.
+
+For valid runs, stdout is one JSON object with absolute `left` and `right`
+paths, `equal`, and `first_difference`. Equal runs exit `0` and report
+`first_difference` as `null`; unequal runs exit `1` and report the first
+difference as an object such as:
+
+```json
+{"artifact": "data/episode_0000.json", "pointer": "/beliefs/0/0"}
+```
+
+`artifact` is the canonical path relative to either run root; `pointer`
+is an RFC 6901 JSON Pointer to the differing value or tensor. Object key
+order does not affect equality; differences are visited in lexicographic
+key order. Neither valid
+outcome writes to stderr. Invalid evidence takes precedence over
+differences: it exits `1` with a path diagnostic on stderr and no stdout.
+Invalid usage (including any other option except `--help`) exits `2`.
 
 ## Python runs and demo artifacts
 
@@ -52,6 +92,8 @@ episodes, metrics, and final checkpoint through `Logger(output_manager=...)`.
 The CLI writes `metadata/run.json` separately. Reusing the runner starts a
 fresh persisted run; read the current directory from
 `runner.logger.output_manager.experiment_dir` after each call.
+CLI runs, including replay, release completed episode trajectories after
+saving them, while retaining metrics and the final episode's agent history.
 `run_episode()` does not write artifacts. In `run()`, `save_every` sets
 the interval for additional checkpoints (default: 10 completed episodes);
 `evaluate()` writes only the final checkpoint.

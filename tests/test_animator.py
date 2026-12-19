@@ -57,8 +57,13 @@ def test_real_gif_exports_from_bfloat16_history(tmp_path, stationary_history, me
         gif.seek(1)
         assert ImageChops.difference(first, gif.convert("RGB")).getbbox() is not None
 
+    axes = animation._fig.axes
     if method in TRAJECTORY_METHODS:
         _assert_trajectory_limits(animation, [(0.0, 0.0), goal.tolist()])
+        _assert_trajectory_legend_fits(animation)
+        axes = axes[1:]
+    for ax in axes:
+        _assert_short_series_margins(ax, 2)
 
 
 def _assert_trajectory_limits(animation, points):
@@ -69,6 +74,35 @@ def _assert_trajectory_limits(animation, points):
         assert x_min < x < x_max
         assert y_min < y < y_max
     assert ax.get_aspect() == 1.0
+
+
+def _assert_trajectory_legend_fits(animation):
+    fig = animation._fig
+    legend = fig.axes[0].get_legend().get_window_extent()
+    assert fig.bbox.contains(legend.x0, legend.y0)
+    assert fig.bbox.contains(legend.x1, legend.y1)
+    for ax in fig.axes:
+        assert not legend.overlaps(ax.get_tightbbox(bbox_extra_artists=[]))
+
+
+def _assert_short_series_margins(ax, frames):
+    left, right = ax.get_xlim()
+    assert -1 < left < 0
+    assert frames - 1 < right < frames
+    assert -left == pytest.approx(right - (frames - 1))
+
+
+@pytest.mark.parametrize("method", TRAJECTORY_METHODS)
+def test_short_narrow_trajectory_legend_leaves_axes_and_labels_visible(tmp_path, method):
+    observations = [[0.0, 0.0], [0.1, 0.2]]
+    history = {"observations": observations, "vfe": [0.4, 0.3], "efe": [0.1, 0.2]}
+
+    animation = getattr(Animator(save_dir=tmp_path), method)(history, filename="narrow.gif")
+
+    with Image.open(tmp_path / "narrow.gif") as gif:
+        assert gif.n_frames == 2
+    _assert_trajectory_limits(animation, observations)
+    _assert_trajectory_legend_fits(animation)
 
 
 @pytest.mark.parametrize("method", TRAJECTORY_METHODS)
@@ -234,11 +268,102 @@ def test_comprehensive_gif_keeps_only_recorded_candidates_and_the_full_mean(tmp_
     candidates = next(
         artist for artist in efe_ax.collections if artist.get_label() == "Candidate scores"
     )
-    expected = [(step, score.item()) for step, row in enumerate(rows) for score in row[:10]]
+    expected = [(step, score.item()) for step, row in enumerate(rows) for score in row]
     np.testing.assert_array_equal(candidates.get_offsets(), expected)
+    lower, upper = efe_ax.get_ylim()
+    assert lower < min(score for _, score in expected)
+    assert upper > max(score for _, score in expected)
     mean = next(line for line in efe_ax.lines if line.get_label() == "Candidate mean")
     np.testing.assert_array_equal(mean.get_xdata(), range(3))
     np.testing.assert_array_equal(mean.get_ydata(), torch.stack(history["efe"]).numpy())
+    for ax in animation._fig.axes[1:]:
+        _assert_short_series_margins(ax, 3)
+
+
+def test_comprehensive_gif_plots_large_python_integer_mean(tmp_path):
+    history = {"observations": [[0, 0]], "vfe": [1], "efe": [10**20]}
+
+    animation = Animator(save_dir=tmp_path).animate_comprehensive(history)
+
+    efe_ax = next(ax for ax in animation._fig.axes if "Expected Free Energy" in ax.get_title())
+    mean = next(line for line in efe_ax.lines if line.get_label() == "Candidate mean")
+    np.testing.assert_array_equal(mean.get_xdata(), [0])
+    np.testing.assert_array_equal(mean.get_ydata(orig=False), [1e20])
+    lower, upper = efe_ax.get_ylim()
+    assert np.isfinite([lower, upper]).all()
+    assert lower < 1e20 < upper
+    assert efe_ax.get_ylabel() == ""
+    _assert_short_series_margins(efe_ax, 1)
+
+    with Image.open(tmp_path / "comprehensive_animation.gif") as gif:
+        assert gif.format == "GIF"
+        assert gif.n_frames == 1
+        assert any(low < high for low, high in gif.convert("RGB").getextrema())
+
+
+_LONGDOUBLE_SCORE = np.ldexp(np.longdouble(1), np.finfo(np.longdouble).maxexp - 2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "full_means", "row_dtype", "mean_dtype"),
+    [
+        ([[0.0, 0.0], [0.0] * 10 + [-1e308, 1e308]], [0.0, 0.0], np.float64, np.float32),
+        ([[1.7e308], [1.7e308]], [1.7e308, 1.7e308], np.float64, np.float64),
+        (
+            [[0.0, 0.0], [0.0] * 10 + [-_LONGDOUBLE_SCORE, _LONGDOUBLE_SCORE]],
+            [0.0, 0.0],
+            np.longdouble,
+            np.float32,
+        ),
+    ],
+    ids=["opposite-extrema", "stationary-extremum", "native-longdouble-extrema"],
+)
+def test_comprehensive_gif_scales_extreme_candidate_scores(
+    tmp_path, rows, full_means, row_dtype, mean_dtype
+):
+    history = {
+        "observations": [[0.0, 0.0], [0.2, -0.1]],
+        "vfe": [1.0, 0.5],
+        "efe": np.array(full_means, dtype=mean_dtype),
+        "efe_per_policy": [np.array(row, dtype=row_dtype) for row in rows],
+    }
+
+    animation = Animator(save_dir=tmp_path).animate_comprehensive(history)
+
+    with Image.open(tmp_path / "comprehensive_animation.gif") as gif:
+        assert gif.format == "GIF"
+        assert gif.n_frames == 2
+        first = gif.convert("RGB")
+        gif.seek(1)
+        assert ImageChops.difference(first, gif.convert("RGB")).getbbox() is not None
+
+    efe_ax = next(ax for ax in animation._fig.axes if "Expected Free Energy" in ax.get_title())
+    candidates = next(
+        artist for artist in efe_ax.collections if artist.get_label() == "Candidate scores"
+    )
+    mean = next(line for line in efe_ax.lines if line.get_label() == "Candidate mean")
+    label = efe_ax.get_ylabel()
+    assert label.startswith("Score (× ") and label.endswith(")")
+    scale = np.longdouble(label.removeprefix("Score (× ").removesuffix(")"))
+    assert np.isfinite(scale) and scale > 1.0
+
+    offsets = candidates.get_offsets()
+    assert offsets.shape == (sum(map(len, rows)), 2)
+    assert np.isfinite(offsets).all()
+    assert np.isfinite(mean.get_ydata()).all()
+    assert np.isfinite(efe_ax.get_yticks()).all()
+    lower, upper = efe_ax.get_ylim()
+    assert np.isfinite([lower, upper]).all()
+    assert lower < offsets[:, 1].min() <= offsets[:, 1].max() < upper
+    np.testing.assert_array_equal(offsets[:, 0], np.repeat(np.arange(2), list(map(len, rows))))
+    expected_scores = np.concatenate(rows).astype(np.longdouble) / scale
+    np.testing.assert_allclose(offsets[:, 1], expected_scores, rtol=1e-15, atol=0)
+    np.testing.assert_array_equal(mean.get_xdata(), [0, 1])
+    expected_means = np.asarray(full_means, dtype=np.longdouble) / scale
+    np.testing.assert_allclose(mean.get_ydata(), expected_means, rtol=1e-15, atol=0)
+    np.testing.assert_array_equal(history["efe"], full_means)
+    for values, row in zip(history["efe_per_policy"], rows):
+        np.testing.assert_array_equal(values, row)
 
 
 @pytest.mark.parametrize(

@@ -9,9 +9,10 @@ Use `active-torchference` to run a seeded experiment or the Python API to
 compose your own perception, planning, and action loop. Start with the
 [CPU quick start](docs/QUICKSTART.md) for installation and a three-step
 oscillator run. Use `--verify RUN_DIR` to check a saved CLI run without
-rerunning it, or `--replay RUN_DIR` to start a new run from the recorded
-settings. See the [output guide](docs/OUTPUT_STRUCTURE.md) for the
-artifacts and [bundled examples](examples/README.md#verify-a-saved-demo-collection)
+rerunning it, `--compare LEFT RIGHT` to verify and compare two saved runs
+on CPU, or `--replay RUN_DIR` to start a new run from the recorded settings.
+See the [output guide](docs/OUTPUT_STRUCTURE.md) for the artifacts and
+[bundled examples](examples/README.md#verify-a-saved-demo-collection)
 for verifying demo collections with `--verify-root`. To run experiments
 in Python or restore just the agent state, see the [API reference](docs/API.md).
 

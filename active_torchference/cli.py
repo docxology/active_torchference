@@ -8,6 +8,7 @@ from pathlib import Path
 from secrets import randbits
 from stat import S_ISDIR
 from statistics import mean
+from sys import maxsize
 from typing import Any
 
 import torch
@@ -26,6 +27,7 @@ _ENVIRONMENTS = {
     "oscillator": OscillatorEnvironment,
 }
 _MAX_TENSOR_DIM = 2**63 - 1
+_MAX_CPU_STORAGE_BYTES = min(_MAX_TENSOR_DIM, maxsize)
 _RUN_OPTION_TYPES = {
     "environment": str,
     "episodes": int,
@@ -64,7 +66,7 @@ def _load_config(path: Path | None, seed: int | None, environment: str) -> Confi
 
 
 def _validate_run_config(config: Config, environment: str) -> None:
-    for field_name in ("hidden_dim", "action_dim", "obs_dim", "num_rollouts"):
+    for field_name in ("hidden_dim", "action_dim", "obs_dim", "num_rollouts", "horizon"):
         if getattr(config, field_name) > _MAX_TENSOR_DIM:
             raise ValueError(
                 f"{field_name} exceeds the signed int64 tensor dimension limit ({_MAX_TENSOR_DIM})"
@@ -75,6 +77,33 @@ def _validate_run_config(config: Config, environment: str) -> None:
         raise ValueError(
             f"unsupported device type {config.device.type!r}; expected cpu, cuda, mps, or xpu"
         )
+    if config.device.type == "cpu":
+        _validate_cpu_rollout_storage(config)
+
+
+def _validate_cpu_rollout_storage(config: Config) -> None:
+    states, actions, observations = config.hidden_dim, config.action_dim, config.obs_dim
+    rollouts = config.num_rollouts
+    # PolicyEvaluator uses 2 points per state dimension for every sampled policy.
+    batch = rollouts * (2 * states)
+    width = torch.finfo(config.dtype).bits // 8
+    # Low-precision action sampling, observation moments, and horizon scores use float32 buffers.
+    working_width = max(width, 4)
+    for label, elements, element_width in (
+        ("rollout actions", rollouts * actions, working_width),
+        ("expanded cubature states", batch * states, width),
+        ("expanded cubature actions", batch * actions, width),
+        ("cubature transition inputs", batch * (states + actions), width),
+        ("cubature hidden activations", batch * (2 * states), width),
+        ("cubature observations", batch * observations, working_width),
+        ("horizon scores", config.horizon * rollouts, working_width),
+    ):
+        required_bytes = elements * element_width
+        if required_bytes > _MAX_CPU_STORAGE_BYTES:
+            raise ValueError(
+                f"{label} require {required_bytes} bytes, exceeding the signed CPU tensor "
+                f"storage limit ({_MAX_CPU_STORAGE_BYTES} bytes)"
+            )
 
 
 def _load_saved_settings(source: Path) -> tuple[Config, dict[str, Any]]:
@@ -111,12 +140,34 @@ def _load_saved_settings(source: Path) -> tuple[Config, dict[str, Any]]:
     return config, options
 
 
+def _resolve_output_directory(path: Path) -> Path:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        pass  # Allow cancellation through a missing directory without creating it.
+    else:
+        if not S_ISDIR(info.st_mode):
+            raise NotADirectoryError(f"output path is not a directory: {path}")
+    return path.resolve()
+
+
+def _normalize_replay_root(root: Path) -> Path:
+    absolute = root.absolute()
+    directory = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        if part == "..":
+            # Check traversal before canceling a component. Resolving the
+            # whole path at once would silently discard a file before '..'.
+            directory = _resolve_output_directory(directory).parent
+        else:
+            directory /= part
+    return _resolve_output_directory(directory)
+
+
 def _validate_destination(root: Path, name: str | None, source: Path | None) -> Path:
     source_stat = None
     if source is not None:
-        # Use this resolved path for creation as well: mkdir(parents=True) on a
-        # path through a missing directory and '..' could create it in the source.
-        root = root.resolve()
+        root = _normalize_replay_root(root)
         source_stat = source.stat()
 
     for directory in (root, *root.parents):
@@ -188,8 +239,33 @@ def _verify(parser: argparse.ArgumentParser, source: Path) -> int:
     return 0
 
 
+def _compare(parser: argparse.ArgumentParser, left: Path, right: Path) -> int:
+    from ._verification import compare_runs
+
+    try:
+        left, right = left.absolute(), right.absolute()
+        difference = compare_runs(
+            (left, *_load_saved_settings(left)), (right, *_load_saved_settings(right))
+        )
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: error: invalid run evidence: {exc}\n")
+
+    print(
+        json.dumps(
+            {
+                "left": str(left),
+                "right": str(right),
+                "equal": difference is None,
+                "first_difference": difference,
+            },
+            allow_nan=False,
+        )
+    )
+    return 0 if difference is None else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run or verify an experiment and print a JSON summary."""
+    """Run, verify, or compare experiments and print a JSON result."""
     parser = argparse.ArgumentParser(
         prog="active-torchference",
         description=__doc__,
@@ -216,15 +292,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="RUN_DIR",
         help="validate saved run evidence without rerunning the experiment",
     )
+    parser.add_argument(
+        "--compare",
+        type=Path,
+        nargs=2,
+        action="append",
+        metavar=("LEFT", "RIGHT"),
+        help="validate and compare two saved runs without rerunning either experiment",
+    )
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--name", help="new experiment directory name")
     supplied = vars(parser.parse_args(argv))
-    verify = supplied.pop("verify", None)
-    if verify is not None:
+    if "compare" in supplied or "verify" in supplied:
+        mode = "compare" if "compare" in supplied else "verify"
+        paths = supplied.pop(mode)
         if supplied:
             overrides = ", ".join(f"--{option.replace('_', '-')}" for option in supplied)
-            parser.error(f"--verify cannot be combined with {overrides}")
-        return _verify(parser, verify)
+            parser.error(f"--{mode} cannot be combined with {overrides}")
+        if mode == "verify":
+            return _verify(parser, paths)
+        if len(paths) != 1:
+            parser.error("--compare may only be supplied once")
+        return _compare(parser, *paths[0])
 
     replay = supplied.pop("replay", None)
     output_root = supplied.pop("output_root", Path("output"))
@@ -236,7 +325,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     source = None
     try:
         if replay is not None:
-            source = replay.resolve(strict=True)
+            # Keep the lexical root for evidence validation, which rejects a
+            # symlink at the run directory but allows aliases above it.
+            source = replay.absolute()
             config, run_options = _load_saved_settings(source)
         else:
             environment_name = supplied.get("environment", "continuous")
@@ -279,6 +370,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_steps_per_episode=run_options["max_steps_per_episode"],
             deterministic=run_options["deterministic"],
             verbose=False,
+            retain_episodes=False,
         )
         summary = _summarize(output.experiment_dir, run_options, logger.metrics)
         print(json.dumps(summary, allow_nan=False))

@@ -2,8 +2,6 @@
 
 import json
 import math
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -45,6 +43,7 @@ def _assert_parser_error(args, capsys, error, *, status=2, path=None):
     if path is not None:
         assert str(path) in streams.err
     assert "Traceback" not in streams.err
+    return streams.err
 
 
 @pytest.fixture
@@ -195,11 +194,18 @@ def test_cli_replays_saved_settings(tmp_path, capsys, config_path, deterministic
     assert original["total_steps"] == 4
     assert _read_json(source / _RUN_JSON)["deterministic"] is deterministic
 
-    # Replay must work even with an unreadable checkpoint.
+    # Replay must work even with an unreadable checkpoint and an aliased source parent.
     (source / "checkpoints/final_checkpoint.pt").write_bytes(b"not a checkpoint")
+    parent_alias = tmp_path / "aliased-parent"
+    parent_alias.symlink_to(tmp_path, target_is_directory=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    output_alias = source / "output-alias"
+    output_alias.symlink_to(outside, target_is_directory=True)
     before = _snapshot_tree(source)
-    # Normalizing the destination must not create this intermediate directory in the source.
-    output_root = source / "not-created" / ".." / ".." / "replays"
+    # Cancel the missing component without creating it and follow the directory
+    # link before visiting its parent.
+    output_root = source / "not-created" / ".." / output_alias.name / ".." / "replays"
     destination = tmp_path / "replays" / "trial"
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(101)
@@ -207,7 +213,7 @@ def test_cli_replays_saved_settings(tmp_path, capsys, config_path, deterministic
             main(
                 [
                     "--replay",
-                    str(source),
+                    str(parent_alias / source.name),
                     "--output-root",
                     str(output_root),
                     "--name",
@@ -396,11 +402,15 @@ def test_cli_verify_rejects_symlinked_envelope(verify_source, capsys):
     assert path.is_symlink()
 
 
-def test_cli_verify_rejects_link_used_as_run_root(verify_source, capsys):
-    link = verify_source.parent.resolve() / "linked-run"
+@pytest.mark.parametrize(("flag", "status"), [("--replay", 2), ("--verify", 1)])
+def test_cli_rejects_link_used_as_run_root(verify_source, capsys, flag, status):
+    root = verify_source.parent
+    link = root / "linked-run"
     link.symlink_to(verify_source.name, target_is_directory=True)
+    before = _snapshot_tree(root)
 
-    _assert_verify_error(link, capsys, link, "symlink")
+    _assert_parser_error([flag, str(link)], capsys, "symlink", status=status, path=link)
+    assert _snapshot_tree(root) == before
 
 
 def test_cli_verify_rejects_wrong_checkpoint_parameter_shape(verify_source, capsys):
@@ -519,7 +529,9 @@ def test_cli_rejects_deeply_nested_saved_config(replay_source, monkeypatch, caps
     assert _snapshot_tree(root) == before
 
 
-@pytest.mark.parametrize("field", ["hidden_dim", "action_dim", "obs_dim", "num_rollouts"])
+@pytest.mark.parametrize(
+    "field", ["hidden_dim", "action_dim", "obs_dim", "num_rollouts", "horizon"]
+)
 def test_cli_replay_rejects_tensor_dimensions_outside_int64(tmp_path, capsys, replay_source, field):
     path = replay_source / _CONFIG_JSON
     path.write_text(json.dumps({**_read_json(path), field: 2**63}), encoding="utf-8")
@@ -554,15 +566,43 @@ def test_cli_replay_refuses_existing_destination(tmp_path, capsys, replay_source
     assert _snapshot_tree(destination) == before
 
 
-@pytest.mark.parametrize("location", [".", "new/nested"])
-def test_cli_replay_refuses_destination_under_source(capsys, replay_source, location):
-    before = _snapshot_tree(replay_source)
+@pytest.mark.parametrize(
+    ("location", "aliased"), [(".", False), ("new/nested", False), ("new/nested", True)]
+)
+def test_cli_replay_refuses_destination_under_source(capsys, replay_source, location, aliased):
+    parent = replay_source
+    if aliased:
+        parent = replay_source.with_name("source-alias")
+        parent.symlink_to(replay_source, target_is_directory=True)
+    root = replay_source.parent
+    before = _snapshot_tree(root)
+
     _assert_parser_error(
-        ["--replay", str(replay_source), "--output-root", str(replay_source / location)],
+        ["--replay", str(replay_source), "--output-root", str(parent / location)],
         capsys,
         "replay output must be outside the source run directory",
     )
-    assert _snapshot_tree(replay_source) == before
+    assert _snapshot_tree(root) == before
+
+
+@pytest.mark.parametrize("aliased", [False, True], ids=["file", "symlink-to-file"])
+def test_cli_replay_refuses_file_traversal_before_parent(tmp_path, capsys, replay_source, aliased):
+    component = tmp_path / "file"
+    component.write_text("keep existing contents", encoding="utf-8")
+    if aliased:
+        alias = tmp_path / "file-alias"
+        alias.symlink_to(component)
+        component = alias
+    destination = component / ".." / "replays"
+    before = _snapshot_tree(tmp_path)
+
+    _assert_parser_error(
+        ["--replay", str(replay_source), "--output-root", str(destination)],
+        capsys,
+        "output path is not a directory",
+        path=component,
+    )
+    assert _snapshot_tree(tmp_path) == before
 
 
 @pytest.mark.parametrize(
@@ -616,7 +656,9 @@ def test_cli_rejects_invalid_cuda_index_without_output(tmp_path, capsys, config_
     assert not output_root.exists()
 
 
-@pytest.mark.parametrize("field", ["hidden_dim", "action_dim", "obs_dim", "num_rollouts"])
+@pytest.mark.parametrize(
+    "field", ["hidden_dim", "action_dim", "obs_dim", "num_rollouts", "horizon"]
+)
 def test_cli_rejects_tensor_dimensions_outside_int64(tmp_path, capsys, config_path, field):
     config_path.write_text(json.dumps({**_read_json(config_path), field: 2**63}), encoding="utf-8")
     output_root = tmp_path / "output"
@@ -629,69 +671,64 @@ def test_cli_rejects_tensor_dimensions_outside_int64(tmp_path, capsys, config_pa
     assert not output_root.exists()
 
 
-def test_cli_reports_unrepresentable_tensor_storage(tmp_path, capsys, config_path):
-    # This float32 observation would require 2**64 bytes, so allocation cannot begin.
-    config_path.write_text(
-        json.dumps({**_read_json(config_path), "obs_dim": 2**62, "dtype": "float32"}),
-        encoding="utf-8",
-    )
-    output_root = tmp_path / "output"
-
-    with pytest.raises(SystemExit) as exc:
-        main(
-            [
-                "--environment",
-                "continuous",
-                "--config",
-                str(config_path),
-                "--output-root",
-                str(output_root),
-            ]
-        )
-
-    assert exc.value.code == 1
-    streams = capsys.readouterr()
-    assert not streams.out
-    assert "cannot initialize experiment" in streams.err
-    assert len(streams.err.splitlines()) == 1
-    assert not output_root.exists()
-
-
-def test_cli_reports_rollout_storage_overflow(tmp_path, config_path):
-    # A single float32 rollout-action batch would require 2**64 bytes.
-    config_path.write_text(
-        json.dumps(
-            {
-                **_read_json(config_path),
-                "device": "cpu",
-                "dtype": "float32",
-                "action_dim": 4,
-                "num_rollouts": 2**60,
-            }
+@pytest.mark.parametrize(
+    ("settings", "label"),
+    [
+        ({"obs_dim": 2**62}, "cubature observations"),
+        ({"action_dim": 4, "num_rollouts": 2**60}, "rollout actions"),
+        ({"num_rollouts": 2**56}, "expanded cubature states"),
+        ({"hidden_dim": 1, "action_dim": 4, "num_rollouts": 2**58}, "expanded cubature actions"),
+        (
+            {"hidden_dim": 1, "action_dim": 2, "num_rollouts": 3 * 2**57},
+            "cubature transition inputs",
         ),
+        ({"hidden_dim": 2, "action_dim": 1, "num_rollouts": 2**57}, "cubature hidden activations"),
+        (
+            {
+                "hidden_dim": 1,
+                "action_dim": 1,
+                "obs_dim": 8,
+                "num_rollouts": 2**57,
+                "dtype": "float16",
+            },
+            "cubature observations",
+        ),
+        ({"horizon": 2**60}, "horizon scores"),
+        ({"dtype": "float16", "num_rollouts": 2, "horizon": 2**60}, "horizon scores"),
+        ({"dtype": "bfloat16", "num_rollouts": 2, "horizon": 2**60}, "horizon scores"),
+    ],
+)
+def test_cli_rejects_unrepresentable_tensor_storage(tmp_path, capsys, config_path, settings, label):
+    config_path.write_text(
+        json.dumps({**_read_json(config_path), "device": "cpu", "dtype": "float32", **settings}),
         encoding="utf-8",
     )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from active_torchference.cli import main; raise SystemExit(main())",
-            "--config",
-            str(config_path),
-            "--steps",
-            "1",
-            "--output-root",
-            str(tmp_path / "output"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
+    # A regression in preflight must fail at reservation rather than attempt
+    # any huge allocation or loop through an enormous horizon.
+    blocked = tmp_path / "occupied"
+    blocked.mkdir()
+    before = _snapshot_tree(tmp_path)
+
+    error = _assert_parser_error(
+        ["--config", str(config_path), "--output-root", str(tmp_path), "--name", blocked.name],
+        capsys,
+        f"{label} require",
+        path=config_path,
     )
-    assert result.returncode == 1, result.stderr
-    assert not result.stdout
-    assert "experiment failed:" in result.stderr
-    assert "storage size calculation overflowed" in result.stderr.lower()
-    assert "Traceback" not in result.stderr
+    assert "exceeding the signed CPU tensor storage limit" in error
+    assert _snapshot_tree(tmp_path) == before
+
+
+def test_cli_replay_rejects_rollout_storage_overflow(tmp_path, capsys, replay_source):
+    config_path = replay_source / _CONFIG_JSON
+    config_path.write_text(
+        json.dumps({**_read_json(config_path), "action_dim": 4, "num_rollouts": 2**60}),
+        encoding="utf-8",
+    )
+    before = _snapshot_tree(tmp_path)
+
+    _assert_replay_error(replay_source, tmp_path / "replays", capsys, "signed CPU tensor storage")
+    assert _snapshot_tree(tmp_path) == before
 
 
 def test_cli_reports_numeric_failure(tmp_path, capsys, config_path):

@@ -125,6 +125,18 @@ def test_softmax():
     assert torch.all(probs <= 1)
 
 
+def test_softmax_keeps_float16_inference_dtype_under_autocast():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logits = torch.tensor([0.0, 1.0], device=device, dtype=torch.float16, requires_grad=True)
+    values = logits.new_tensor([0.0, 1.0])
+
+    with torch.no_grad(), torch.autocast(device):
+        probabilities = softmax(logits)
+
+    assert probabilities.dtype == logits.dtype
+    torch.testing.assert_close(probabilities @ values, logits.new_tensor(1 / (1 + math.exp(-1))))
+
+
 @pytest.mark.parametrize("values", [[1, 2], [False, True]])
 def test_softmax_accepts_discrete_logits_at_default_temperature(values):
     upper = 1 / (1 + math.exp(-1))
@@ -169,6 +181,97 @@ def test_softmax_handles_finite_logits_that_overflow_when_scaled_directly(dtype)
     torch.testing.assert_close(softmax(logits, temperature=0.25), expected)
 
 
+def test_softmax_keeps_both_extreme_logits_at_high_temperature():
+    maximum = torch.finfo(torch.float32).max
+    logits = torch.tensor([-maximum, maximum], dtype=torch.float32, requires_grad=True)
+    tail = 1 / (1 + math.exp(8.0))
+
+    torch.testing.assert_close(
+        softmax(logits, temperature=maximum / 4), logits.new_tensor([tail, 1 - tail])
+    )
+
+
+@pytest.mark.parametrize("temperature", [0.25, 1.0, 4.0])
+@pytest.mark.parametrize(("dtype", "gap"), [(torch.float32, 20.0), (torch.float64, 40.0)])
+def test_softmax_preserves_gradient_when_winner_rounds_to_one(temperature, dtype, gap):
+    logits = torch.tensor([0.0, -gap * temperature], dtype=dtype, requires_grad=True)
+
+    probabilities = softmax(logits, temperature=temperature)
+    assert probabilities[0].item() == 1.0
+    (gradient,) = torch.autograd.grad(probabilities[0], logits)
+
+    ratio = math.exp(-gap)
+    derivative = ratio / (1 + ratio) ** 2 / temperature
+    torch.testing.assert_close(
+        gradient, logits.new_tensor([derivative, -derivative]), rtol=1e-6, atol=0.0
+    )
+
+
+def test_softmax_preserves_batched_tied_winner_gradients():
+    logits = torch.tensor(
+        [[0.0, 0.0, -20.0], [0.0, -20.0, 0.0]], dtype=torch.float32, requires_grad=True
+    )
+
+    probabilities = softmax(logits)
+    winning_mass = probabilities[0, :2].sum() + probabilities[1, ::2].sum()
+    (gradient,) = torch.autograd.grad(winning_mass, logits)
+
+    ratio = math.exp(-20.0)
+    derivative = ratio / (2 + ratio) ** 2
+    expected = logits.new_tensor(
+        [[derivative, derivative, -2 * derivative], [derivative, -2 * derivative, derivative]]
+    )
+    torch.testing.assert_close(gradient, expected, rtol=1e-6, atol=0.0)
+
+
+def test_softmax_preserves_native_backward_for_equal_logits_at_low_temperature():
+    logits = torch.zeros(4, dtype=torch.float32, requires_grad=True)
+    temperature = 2.0**-24
+    weights = logits.new_tensor([0.0, 1.0, -1.0 + 2.0**-23, 0.0])
+
+    (gradient,) = torch.autograd.grad((softmax(logits, temperature) * weights).sum(), logits)
+
+    torch.testing.assert_close(
+        gradient, logits.new_tensor([-0.125, 4194304.0, -4194303.5, -0.125]), rtol=0.0, atol=0.0
+    )
+
+
+def test_softmax_preserves_native_and_saturated_gradients_in_the_same_batch():
+    temperature = 2.0**-24
+    gap = 20.0
+    logits = (
+        torch.tensor(
+            [
+                [0.0, 0.0, -math.log(2.0), -math.log(2.0)],
+                [0.0, -gap, -gap, -gap],
+                [-gap, 0.0, -gap, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        .mul_(temperature)
+        .requires_grad_()
+    )
+    weights = logits.new_tensor(
+        [[0.0, 1.0, -2.0 + 2.0**-22, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0]]
+    )
+
+    (gradient,) = torch.autograd.grad(softmax(logits, temperature), logits, grad_outputs=weights)
+    (native_gradient,) = torch.autograd.grad(
+        torch.softmax(logits / temperature, dim=-1), logits, grad_outputs=weights
+    )
+
+    ratio = math.exp(-gap)
+    single = ratio / (1 + 3 * ratio) ** 2 / temperature
+    tied = 2 * ratio / (2 + 2 * ratio) ** 2 / temperature
+    torch.testing.assert_close(gradient[0], native_gradient[0], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(
+        gradient[1:],
+        logits.new_tensor([[3 * single, -single, -single, -single], [-tied, tied, -tied, tied]]),
+        rtol=1e-6,
+        atol=0.0,
+    )
+
+
 def test_softmax_preserves_winning_float16_logit_gradient():
     logits = torch.tensor([0.0, -1.125], dtype=torch.float16, requires_grad=True)
     temperature = 0.125
@@ -182,6 +285,38 @@ def test_softmax_preserves_winning_float16_logit_gradient():
     torch.testing.assert_close(probabilities, logits.new_tensor([winning, 1 - winning]))
     torch.testing.assert_close(
         gradient, logits.new_tensor([derivative, -derivative]), rtol=1e-3, atol=0.0
+    )
+
+
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_softmax_avoids_overflow_when_scaling_forward_tangent(requires_grad):
+    logits = torch.tensor([0.0, -0.125], dtype=torch.float32, requires_grad=requires_grad)
+    tangent = logits.new_tensor([2.0**126, -(2.0**126)])
+    temperature = 0.5
+
+    _, derivative = torch.func.jvp(lambda x: softmax(x, temperature), (logits,), (tangent,))
+    _, expected = torch.func.jvp(
+        lambda x: torch.softmax(x / temperature, dim=-1), (logits.double(),), (tangent.double(),)
+    )
+
+    torch.testing.assert_close(derivative, expected.float(), rtol=1e-6, atol=0.0)
+
+
+@pytest.mark.parametrize("direction", [(1.0, 0.0), (0.0, 1.0)])
+def test_softmax_preserves_float16_forward_tangent_when_winner_rounds_to_one(direction):
+    logits = torch.tensor([0.0, -9.0], dtype=torch.float16)
+    tangent = logits.new_tensor(direction)
+
+    probabilities, derivative = torch.func.jvp(softmax, (logits,), (tangent,))
+    expected_probabilities, expected_derivative = torch.func.jvp(
+        lambda x: torch.softmax(x, dim=-1), (logits.double(),), (tangent.double(),)
+    )
+
+    assert probabilities.dtype == derivative.dtype == logits.dtype
+    assert probabilities[0].item() == 1.0
+    torch.testing.assert_close(probabilities, expected_probabilities.to(logits.dtype))
+    torch.testing.assert_close(
+        derivative, expected_derivative.to(logits.dtype), rtol=1e-3, atol=0.0
     )
 
 

@@ -105,8 +105,6 @@ class VariationalFreeEnergy:
 
 
 def _predictive_information(std: torch.Tensor, precision: float) -> torch.Tensor:
-    if std.dtype in _LOW_PRECISION_DTYPES:
-        std = std.float()
     if precision <= 0.0:
         scaled = std * precision
         if precision == 0.0:
@@ -185,18 +183,30 @@ class ExpectedFreeEnergy:
             diagnostics are unweighted values; the corresponding weights
             multiply them before the sum is negated.
         """
-        epistemic_dtype = None
-        if state_entropy is None:
-            epistemic_value = _predictive_information(predicted_obs_std, self.precision_obs)
-            if predicted_obs_std.dtype in _LOW_PRECISION_DTYPES:
-                epistemic_dtype = predicted_obs_std.dtype
-        else:
-            epistemic_value = -state_entropy
-
         # Log preference at the predictive mean (negative goal cost).
         pragmatic_value, pragmatic_dtype = _gaussian_log_likelihood_working(
             preferred_obs, predicted_obs, self.precision_obs
         )
+
+        epistemic_dtype = None
+        if state_entropy is None:
+            std = predicted_obs_std
+            # Promote before squaring. A scalar preference does not promote a
+            # batch of information values, even if it is float64.
+            if (
+                pragmatic_value.dtype == torch.float64
+                and (pragmatic_value.ndim > 0 or std.ndim <= 1)
+                and std.dtype != torch.float64
+                and std.is_floating_point()
+            ):
+                std = std.double()
+            elif std.dtype in _LOW_PRECISION_DTYPES:
+                std = std.float()
+            if std.dtype != predicted_obs_std.dtype:
+                epistemic_dtype = predicted_obs_std.dtype
+            epistemic_value = _predictive_information(std, self.precision_obs)
+        else:
+            epistemic_value = -state_entropy
 
         # Weight before narrowing so subnormal contributions can still affect EFE.
         weighted_epistemic = self.epistemic_weight * epistemic_value

@@ -2,9 +2,11 @@
 
 from collections.abc import Mapping
 from math import isfinite
+from typing import Any, Dict, Optional, Tuple
 
 import torch
-from typing import Any, Dict, Optional, Tuple
+
+from active_torchference._snapshots import _cpu_snapshot
 from active_torchference.config import Config
 from active_torchference.beliefs import BeliefState, GenerativeModel
 from active_torchference.policy import PolicyEvaluator, TransitionModel, _tempered_action_std
@@ -25,24 +27,6 @@ def _new_history() -> Dict[str, list]:
         "action_samples": [],
         "best_policy_idx": [],
     }
-
-
-def _cpu_snapshot(value: Any) -> Any:
-    if isinstance(value, torch.Tensor):
-        return value.detach().to("cpu", copy=True)
-    if isinstance(value, list):
-        return [_cpu_snapshot(item) for item in value]
-    if isinstance(value, tuple):
-        items = tuple(_cpu_snapshot(item) for item in value)
-        record_type = type(value)
-        if record_type.__module__ == "torch.return_types":
-            return record_type(items)
-        if hasattr(record_type, "_fields"):
-            return record_type(*items)
-        return items
-    if isinstance(value, dict):
-        return {key: _cpu_snapshot(item) for key, item in value.items()}
-    return value
 
 
 def _reject_inference_mode() -> None:
@@ -382,20 +366,24 @@ class ActiveInferenceAgent:
         if isinstance(observation, torch.Tensor):
             observation = self._observation_vector(observation)
 
-        for key, value in (
-            ("observations", observation),
-            ("actions", action),
-            ("beliefs", perception_info["belief_mean"]),
-            ("belief_stds", perception_info["belief_std"]),
-            ("vfe", perception_info["vfe"]),
-            ("efe", planning_info["efe"]),
-            ("efe_per_policy", planning_info["efe_per_policy"]),
-            ("efe_per_policy_per_timestep", planning_info["efe_per_policy_per_timestep"]),
-            ("efe_components", planning_info["efe_components"]),
-            ("action_samples", planning_info["action_samples"]),
-            ("best_policy_idx", planning_info["best_policy_idx"]),
-        ):
-            self.history[key].append(_cpu_snapshot(value))
+        snapshots = {
+            key: _cpu_snapshot(value)
+            for key, value in (
+                ("observations", observation),
+                ("actions", action),
+                ("beliefs", perception_info["belief_mean"]),
+                ("belief_stds", perception_info["belief_std"]),
+                ("vfe", perception_info["vfe"]),
+                ("efe", planning_info["efe"]),
+                ("efe_per_policy", planning_info["efe_per_policy"]),
+                ("efe_per_policy_per_timestep", planning_info["efe_per_policy_per_timestep"]),
+                ("efe_components", planning_info["efe_components"]),
+                ("action_samples", planning_info["action_samples"]),
+                ("best_policy_idx", planning_info["best_policy_idx"]),
+            )
+        }
+        for key, snapshot in snapshots.items():
+            self.history[key].append(snapshot)
 
         return action, info
 

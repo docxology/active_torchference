@@ -40,6 +40,18 @@ The `[horizon, num_rollouts]` costs are summed over the horizon to give
 update. `best_policy_idx` reports the minimum-scoring sampled candidate;
 it does not choose the returned action.
 
+Planning keeps predictive moments, scores, and EFE diagnostics in working
+precision through both reductions: at least `float32` for `float16` and
+`bfloat16`, retaining higher precision when used by predictions or the goal.
+Predicted observation snapshots, actions, and stored policy parameters retain
+their original dtypes.
+
+Each policy update checks that the proposed mean, log standard deviation, and
+temperature-scaled standard deviation are finite before changing either
+parameter. The scale is checked in sampling precision and may underflow to
+zero. A non-finite update raises `FloatingPointError` and leaves both previous
+parameters intact, including when the final action would be deterministic.
+
 This proxy uses only diagonal predictive moments and does not measure exact
 information gain. Direct calls to `ExpectedFreeEnergy.compute()` instead
 accept an explicit `state_entropy` cost, as described in the

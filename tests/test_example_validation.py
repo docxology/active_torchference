@@ -5,7 +5,7 @@ from functools import partial
 import json
 from math import dist
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from shutil import copyfile, copytree
 import subprocess
@@ -122,7 +122,7 @@ def _run_oscillator(directory):
     return logger
 
 
-def _run_sweep_arm(directory, weights):
+def _run_sweep_arm(directory, weights, dtype):
     logger = Logger(
         output_manager=OutputManager(output_root=directory.parent, experiment_name=directory.name)
     )
@@ -135,6 +135,7 @@ def _run_sweep_arm(directory, weights):
             horizon=1,
             epistemic_weight=weights[0],
             pragmatic_weight=weights[1],
+            dtype=dtype,
         )
         config.seed = 42
         environment = ContinuousEnvironment(
@@ -388,14 +389,28 @@ def test_oscillator_tracking_error_matches_post_action_distance(tmp_path):
     ]
 
     # Make both series agree on the distance to the *pre-action* goal instead.
-    action = _read_episode(directory, 1)["actions"][0]
+    episode = _read_episode(directory, 1)
     tracking_error[1] = logger.metrics["distance_to_goal"][1]
-    tracking_error[3] = dist([0.1 * coordinate for coordinate in action], (0.0, 2.0))
+    saved_distance = tracking_error[3]
+    tracking_error[3] = dist([0.1 * coordinate for coordinate in episode["actions"][0]], (0.0, 2.0))
     logger.metrics["distance_to_goal"][3] = tracking_error[3]
     logger.save_metrics()
     assert _errors(tmp_path, example) == [
         f"{path}: episode 0001 distance_to_goal disagrees with oscillator replay at step 0"
     ]
+
+    logger.metrics["distance_to_goal"][3] = tracking_error[3] = saved_distance
+    logger.save_metrics()
+    preferences = episode["preferred_observations"]
+    for step in (0, 1):
+        # Distance can still be right even when the recorded preference is one step ahead.
+        shifted = preferences.copy()
+        shifted[step] = preferences[step + 1]
+        logger.log_episode(1, {**episode, "preferred_observations": shifted})
+        assert _errors(tmp_path, example) == [
+            f"{path}: episode 0001 preferred_observations disagree with pre-action oscillator "
+            f"target at step {step}"
+        ]
 
 
 def test_grid_coverage_counts_post_action_cells_across_episodes(tmp_path):
@@ -426,6 +441,46 @@ def test_grid_coverage_counts_post_action_cells_across_episodes(tmp_path):
             f"{path}: custom.unique_positions disagrees with cumulative grid coverage "
             f"at recorded step {step}"
         ]
+
+
+def test_grid_observations_follow_recorded_actions_from_each_reset(tmp_path):
+    example = replace(runner._EXAMPLES["gridworld_exploration"], episodes=2, plots=(), max_steps=4)
+    directory = tmp_path / "output" / example.output_name
+    logger = _write_run(directory, episode_steps=(4, 4))
+    visited = set()
+    rollouts = (
+        ((0, 0), [[-1, -1], [1, 0], [-1, 1], [0.5, -0.5]]),
+        ((4, 0), [[1, -1], [1, 1], [-1, -1], [0.5, -0.5]]),
+    )
+    for index, (initial, actions) in enumerate(rollouts):
+        for step, info in enumerate(_write_grid_rollout(logger, index, initial, actions)):
+            visited.add(info["position"])
+            logger.log_custom("unique_positions", len(visited))
+            logger.metrics["distance_to_goal"][index * 4 + step] = info["distance_to_goal"]
+    logger.save_metrics()
+    assert _errors(tmp_path, example) == []
+
+    path = directory.relative_to(tmp_path) / "logs/metrics.json"
+    for index, field, step, replacement, reason in (
+        (0, "actions", 0, [1, -1], "grid observation disagrees with action"),
+        (0, "actions", 2, [1, 1], "grid observation disagrees with action"),
+        (1, "actions", 1, [-1, 1], "grid observation disagrees with action"),
+        (
+            1,
+            "preferred_observations",
+            2,
+            [0.6, 0.8],
+            "preferred_observations disagree with grid goal",
+        ),
+    ):
+        episode = _read_episode(directory, index)
+        modified = episode[field].copy()
+        modified[step] = replacement
+        logger.log_episode(index, {**episode, field: modified})
+        assert _errors(tmp_path, example) == [
+            f"{path}: episode {index:04d} {reason} at step {step}"
+        ]
+        logger.log_episode(index, episode)
 
 
 @pytest.mark.parametrize(
@@ -506,15 +561,16 @@ def test_checkpoint_action_mean_matches_final_deterministic_action(tmp_path, nam
     ]
 
 
-def test_comparative_artifacts(tmp_path):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_comparative_artifacts(tmp_path, dtype):
     example = replace(runner._EXAMPLES["epistemic_pragmatic_balance"], max_steps=3)
     directory = tmp_path / "output" / balance.COMPARISON_OUTPUT
     balanced_weights = balance.SWEEP_SETTINGS[1]
     balanced = directory / balance.balance_run_name(*balanced_weights)
-    logger, agent = _run_sweep_arm(balanced, balanced_weights)
+    logger, agent = _run_sweep_arm(balanced, balanced_weights, dtype)
     for weights in balance.SWEEP_SETTINGS:
         if weights != balanced_weights:
-            _run_sweep_arm(directory / balance.balance_run_name(*weights), weights)
+            _run_sweep_arm(directory / balance.balance_run_name(*weights), weights, dtype)
     summary = directory / balance.COMPARISON_PLOT
     with Image.new("RGB", (4, 4)) as image:
         image.save(summary)
@@ -546,13 +602,24 @@ def test_comparative_artifacts(tmp_path):
     ]
 
     # Translate the noiseless rollout and update its distances without changing its seed.
-    shifted = torch.tensor(original["observations"]) + torch.tensor([0.25, 0.0])
+    shifted = torch.tensor(original["observations"], dtype=dtype)
+    shifted[:, 0] += 0.25
     logger.log_episode(0, {**original, "observations": shifted})
     distances = logger.metrics["distance_to_goal"]
     logger.metrics["distance_to_goal"] = torch.linalg.vector_norm(shifted - 2.0, dim=1).tolist()
     logger.save_metrics()
     assert _errors(tmp_path, example) == [
         f"{episode_path}: initial position differs across comparison arms"
+    ]
+
+    # Keep the matched start and make distances agree with a wrong interior observation.
+    moved = torch.tensor(original["observations"], dtype=dtype)
+    moved[1, 0] += 0.025 if dtype == torch.float32 else 1e-9
+    logger.log_episode(0, {**original, "observations": moved})
+    logger.metrics["distance_to_goal"] = torch.linalg.vector_norm(moved - 2.0, dim=1).tolist()
+    logger.save_metrics()
+    assert _errors(tmp_path, example) == [
+        f"{episode_path}: sweep observation disagrees with action at step 1"
     ]
 
     logger.log_episode(0, original)
@@ -856,9 +923,21 @@ def _collection_snapshot(root):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_verify_moved_demo_collection(moved_demo_collection, tmp_path, capsys, legacy):
+@pytest.mark.parametrize(
+    "alternate_parent",
+    [
+        None,
+        PurePosixPath("/old/parent/../producer"),
+        PureWindowsPath(r"D:\old output\producer"),
+        PureWindowsPath(r"\\old-host\old-share\producer"),
+    ],
+)
+def test_verify_moved_demo_collection(
+    moved_demo_collection, tmp_path, capsys, legacy, alternate_parent
+):
     moved, producer = moved_demo_collection
-    root = copytree(moved, tmp_path / "legacy") if legacy else moved
+    rewrite = legacy or alternate_parent is not None
+    root = copytree(moved, tmp_path / "moved") if rewrite else moved
     manifest = root / "report.json"
     report = read_object(manifest)
     result = report["results"][_COLLECTION_EXAMPLE]
@@ -872,6 +951,11 @@ def test_verify_moved_demo_collection(moved_demo_collection, tmp_path, capsys, l
     assert str(producer) not in text
     if legacy:
         del result["relative_work_dir"], result["relative_log"]
+    if alternate_parent is not None:
+        alternate_dir = alternate_parent / _COLLECTION_EXAMPLE
+        result["work_dir"] = str(alternate_dir)
+        result["log"] = str(alternate_dir / "process.log")
+    if rewrite:
         manifest.write_text(json.dumps(report), encoding="utf-8")
 
     before = _collection_snapshot(root)
@@ -970,30 +1054,39 @@ def test_verify_requires_readable_extra_output(moved_demo_collection, tmp_path, 
         extra.chmod(mode)
 
 
-def test_verify_accepts_symlinked_collection_parent(moved_demo_collection):
+@pytest.mark.parametrize("suffix", ["", f"{_COLLECTION_EXAMPLE}/.."], ids=["direct", "via-child"])
+def test_verify_accepts_symlinked_collection_parent(moved_demo_collection, suffix):
     moved, producer = moved_demo_collection
-    assert runner.main(["--verify-root", str(producer.with_name(moved.name))]) == 0
+    operand = producer.with_name(moved.name) / suffix
+    assert runner.main(["--verify-root", str(operand)]) == 0
 
 
-def test_verify_accepts_relative_collection_from_sibling(moved_demo_collection, monkeypatch):
+@pytest.mark.parametrize("suffix", ["", f"{_COLLECTION_EXAMPLE}/.."], ids=["direct", "via-child"])
+def test_verify_accepts_relative_collection_from_sibling(
+    moved_demo_collection, tmp_path, monkeypatch, suffix
+):
     moved, _ = moved_demo_collection
-    sibling = moved.parent / "sibling"
+    sibling = tmp_path / "sibling"
     sibling.mkdir()
+    collection = copytree(moved, tmp_path / moved.name)
     monkeypatch.chdir(sibling)
-    assert runner.main(["--verify-root", f"../{moved.name}"]) == 0
+    operand = Path("..") / collection.name / suffix
+    assert runner.main(["--verify-root", str(operand)]) == 0
 
 
-def test_verify_rejects_symlinked_collection_root(moved_demo_collection, tmp_path, capsys):
+@pytest.mark.parametrize("suffix", ["", f"{_COLLECTION_EXAMPLE}/.."], ids=["direct", "via-child"])
+def test_verify_rejects_symlinked_collection_root(moved_demo_collection, tmp_path, capsys, suffix):
     moved, _ = moved_demo_collection
     root_link = tmp_path / "linked-collection"
     root_link.symlink_to(moved, target_is_directory=True)
-    assert runner.main(["--verify-root", str(root_link)]) == 1
+    operand = root_link / suffix
+    assert runner.main(["--verify-root", str(operand)]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     _, report_context, diagnostic = captured.err.partition("report.json: ")
     assert report_context
-    assert str(root_link) in diagnostic
-    reason = diagnostic.replace(str(root_link), "")
+    assert str(operand) in diagnostic
+    reason = diagnostic.replace(str(operand), "")
     assert "link" in reason and "not allowed" in reason
 
 
@@ -1023,6 +1116,43 @@ def test_verify_rejects_invalid_manifest(
 
     assert runner.main(["--verify-root", str(root)]) == 1
     assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("work_dir", "log", "reason"),
+    [
+        ("/old/other", "/old/other/process.log", f"work_dir must end in {_COLLECTION_EXAMPLE!r}"),
+        (
+            f"/old/alias/../{_COLLECTION_EXAMPLE}",
+            f"/old/{_COLLECTION_EXAMPLE}/process.log",
+            "log must equal work_dir/process.log",
+        ),
+        (
+            rf"D:\old\{_COLLECTION_EXAMPLE}",
+            rf"D:\old\{_COLLECTION_EXAMPLE}\other.log",
+            "log must equal work_dir/process.log",
+        ),
+    ],
+)
+def test_verify_rejects_inconsistent_producer_paths(
+    moved_demo_collection, tmp_path, capsys, legacy, work_dir, log, reason
+):
+    root = copytree(moved_demo_collection[0], tmp_path / "verify")
+    manifest = root / "report.json"
+    report = read_object(manifest)
+    result = report["results"][_COLLECTION_EXAMPLE]
+    result.update(work_dir=work_dir, log=log)
+    if legacy:
+        del result["relative_work_dir"], result["relative_log"]
+    manifest.write_text(json.dumps(report), encoding="utf-8")
+
+    assert runner.main(["--verify-root", str(root)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        f"{root}: report.json: results.{_COLLECTION_EXAMPLE}.{reason}"
+    ]
 
 
 def test_verify_checks_declared_and_present_collection_members(

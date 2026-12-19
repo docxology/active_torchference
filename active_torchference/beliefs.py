@@ -77,6 +77,9 @@ class BeliefState:
         Args:
             gradient: Tuple of (grad_mean, grad_log_std).
             learning_rate: Learning rate (uses config default if None).
+
+        Raises:
+            FloatingPointError: The update would produce an invalid Gaussian.
         """
         if learning_rate is None:
             learning_rate = self.config.learning_rate_beliefs
@@ -84,8 +87,21 @@ class BeliefState:
         grad_mean, grad_log_std = gradient
 
         with torch.no_grad():
-            self.mean.add_(grad_mean, alpha=-learning_rate)
-            self.log_std.add_(grad_log_std, alpha=-learning_rate)
+            # Keep the in-place add's casting and rounding without touching the live tensors.
+            mean = self.mean.clone().add_(grad_mean, alpha=-learning_rate)
+            log_std = self.log_std.clone().add_(grad_log_std, alpha=-learning_rate)
+            std = log_std.exp()
+            valid = (
+                mean.isfinite().all()
+                & log_std.isfinite().all()
+                & (std.isfinite() & (std > 0)).all()
+            )
+            if not valid:
+                raise FloatingPointError(
+                    "belief update must produce a finite mean and log std and a finite positive std"
+                )
+            self.mean.copy_(mean)
+            self.log_std.copy_(log_std)
 
     def reset(self):
         """Reset belief state to prior."""
@@ -100,6 +116,10 @@ class BeliefState:
         Args:
             mean: Prior mean.
             std: Prior standard deviation.
+
+        Raises:
+            ValueError: The prior is not real, has the wrong shape, or is invalid in its stored
+                representation.
         """
         expected_shape = (self.config.hidden_dim,)
         if mean.shape != expected_shape:
@@ -108,16 +128,21 @@ class BeliefState:
             )
         if std.shape != expected_shape:
             raise ValueError(f"prior std must have shape {expected_shape}, got {tuple(std.shape)}")
+        if mean.is_complex():
+            raise ValueError("prior mean must contain only real values")
+        if std.is_complex():
+            raise ValueError("prior std must contain only real values")
 
         with torch.no_grad():
             prior_mean = mean.to(self.device, self.dtype, copy=True)
-            prior_std = std.to(self.device, self.dtype)
-            if not torch.isfinite(prior_mean).all():
+            if not prior_mean.isfinite().all():
                 raise ValueError("prior mean must be finite")
-            if not (torch.isfinite(prior_std) & (prior_std > 0)).all():
-                raise ValueError("prior std must be finite and positive")
+            prior_log_std = std.to(self.device, self.dtype).log()
+            prior_std = prior_log_std.exp()
+            if not (prior_std.isfinite() & (prior_std > 0)).all():
+                raise ValueError("prior std must be finite and positive after log encoding")
             self.prior_mean = prior_mean
-            self.prior_log_std = prior_std.log()
+            self.prior_log_std = prior_log_std
 
     def detach(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """

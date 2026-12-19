@@ -200,12 +200,16 @@ class PolicyEvaluator:
         Args:
             current_belief_mean: Latent mean vector, or scalar if hidden_dim is one.
             current_belief_std: Latent spread vector, or shared scalar/length-one spread.
-            preferred_obs: Goal/preferred observations.
+            preferred_obs: Goal/preferred observations. Nonfloating dtypes are
+                preserved for the EFE calculator.
 
         Returns:
             Tuple of (efe_per_policy, efe_per_policy_per_timestep, info_dict).
             - efe_per_policy: [num_rollouts] - total EFE for each policy
             - efe_per_policy_per_timestep: [horizon, num_rollouts] - EFE per timestep per policy
+
+            Scores and EFE diagnostics use at least float32; action samples and
+            predicted observation snapshots retain their original dtypes.
         """
         dim = self.config.hidden_dim
         if current_belief_mean.ndim > 1 or current_belief_mean.numel() != dim:
@@ -230,28 +234,37 @@ class PolicyEvaluator:
 
         efe_per_timestep = []
         efe_components_history = []
+        floating_goal = preferred_obs.is_floating_point()
+        score_goal = preferred_obs
         for _, observations in self._rollout_steps(initial_states, actions, self.config.horizon):
             observations = observations.unflatten(0, (num_policies, num_points))
             observation_dtype = observations.dtype
-            widen = observation_dtype in _LOW_PRECISION_DTYPES
-            # Keep the population moments in working precision through scoring.
-            if widen:
-                observations = observations.float()
-            predicted_obs_std, predicted_obs = torch.std_mean(observations, dim=1, correction=0)
-            efe_t, components = self.efe_calculator.compute(
-                predicted_obs, predicted_obs_std, preferred_obs.expand_as(predicted_obs)
+            score_dtype = observation_dtype
+            if floating_goal:
+                score_dtype = torch.promote_types(score_dtype, preferred_obs.dtype)
+            if score_dtype in _LOW_PRECISION_DTYPES:
+                score_dtype = torch.float32
+            # Promote before expanding so the broadcast gradient reduces before narrowing.
+            if floating_goal and score_goal.dtype != score_dtype:
+                score_goal = preferred_obs.to(dtype=score_dtype)
+            predicted_obs_std, predicted_obs = torch.std_mean(
+                observations.to(dtype=score_dtype), dim=1, correction=0
             )
-            if widen:
-                score_dtype = torch.promote_types(observation_dtype, preferred_obs.dtype)
-                efe_t = efe_t.to(dtype=score_dtype)
-                components = {
-                    **components,
-                    "epistemic": components["epistemic"].to(dtype=observation_dtype),
-                    "pragmatic": components["pragmatic"].to(dtype=score_dtype),
-                    "efe": efe_t.detach(),
+            efe_t, components = self.efe_calculator.compute(
+                predicted_obs, predicted_obs_std, score_goal.expand_as(predicted_obs)
+            )
+            efe_per_timestep.append(efe_t.to(dtype=torch.promote_types(efe_t.dtype, score_dtype)))
+            # Snapshot the mapping before an injected calculator can replace its entries.
+            efe_components_history.append(
+                {
+                    key: (
+                        value.to(dtype=torch.promote_types(value.dtype, score_dtype))
+                        if isinstance(value, torch.Tensor) and value.is_floating_point()
+                        else value
+                    )
+                    for key, value in components.items()
                 }
-            efe_per_timestep.append(efe_t)
-            efe_components_history.append(components)
+            )
 
         # Stack to get [horizon, num_rollouts]
         efe_per_policy_per_timestep = torch.stack(efe_per_timestep, dim=0)
@@ -282,15 +295,36 @@ class PolicyEvaluator:
         Args:
             gradient: Tuple of (grad_mean, grad_log_std).
             learning_rate: Learning rate (uses config default if None).
+
+        Raises:
+            FloatingPointError: The update would produce non-finite parameters
+                or a non-finite tempered scale; neither parameter is changed.
         """
         if learning_rate is None:
             learning_rate = self.config.learning_rate_policy
 
         grad_mean, grad_log_std = gradient
+        # An out-of-range alpha can fail before PyTorch returns a proposal.
+        if not math.isfinite(learning_rate) or (
+            abs(learning_rate) > torch.finfo(torch.float32).max
+            and (
+                torch.result_type(self.action_mean, grad_mean) != torch.float64
+                or torch.result_type(self.action_log_std, grad_log_std) != torch.float64
+            )
+        ):
+            raise FloatingPointError("policy update learning rate exceeds working precision")
 
         with torch.no_grad():
-            self.action_mean.add_(grad_mean, alpha=-learning_rate)
-            self.action_log_std.add_(grad_log_std, alpha=-learning_rate)
+            mean = self.action_mean.clone().add_(grad_mean, alpha=-learning_rate)
+            log_std = self.action_log_std.clone().add_(grad_log_std, alpha=-learning_rate)
+            scale = _tempered_action_std(log_std, self.config.temperature)
+            if not (mean.isfinite() & log_std.isfinite() & scale.isfinite()).all().item():
+                raise FloatingPointError(
+                    "policy update would produce non-finite parameters or "
+                    "tempered action standard deviation"
+                )
+            self.action_mean.copy_(mean)
+            self.action_log_std.copy_(log_std)
 
     def select_action(self, deterministic: bool = False) -> torch.Tensor:
         """
