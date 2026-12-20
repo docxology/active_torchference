@@ -4,14 +4,14 @@
     {
       "label": "fig:vfe_validation",
       "filename": "vfe_validation.png",
-      "caption": "Variational free-energy validation on the seeded CPU fixture.",
+      "caption": "Variational free-energy validation diagnostics.",
       "generated_by": "validation/validate_vfe_computation.py",
-      "alt_text": "Four panels show VFE per timestep, within-step minimization, latent-state evolution, and the reduction at each step."
+      "alt_text": "Four panels show VFE per timestep, within-step iterations, latent-state evolution, and the change at each step."
     },
     {
       "label": "fig:efe_validation",
       "filename": "efe_validation.png",
-      "caption": "Expected free-energy validation on the seeded CPU fixture.",
+      "caption": "Expected free-energy validation diagnostics.",
       "generated_by": "validation/validate_efe_computation.py",
       "alt_text": "Four panels show candidate EFE, horizon-by-candidate scores, optimization history, and the distribution of policy costs."
     }
