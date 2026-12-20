@@ -64,7 +64,7 @@ def _cards(aggregate: dict) -> str:
 
 
 def _render(data: dict, digest: str) -> str:
-    assets = files("active_torchference").joinpath("report")
+    assets = files("active_torchference.report")
     template = Template(assets.joinpath("index.html").read_text(encoding="utf-8"))
     rows = []
     for run in data["runs"]:
