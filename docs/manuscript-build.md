@@ -85,3 +85,18 @@ separately.
 
 The [numerical evidence](manuscript/03_evidence.md) also describes data from a
 separately [archived episode](../output/simple_navigation/data/episode_0000.json).
+
+### Verify the archived episode claims
+
+Use the [episode at the audited revision](https://github.com/docxology/active_torchference/blob/94bb80835db7acb0c0657d2e3ffb5dc3415a2a63/output/simple_navigation/data/episode_0000.json).
+Its SHA-256 is `1b5f175e22d085388ad253e36aacd3dcd96cbe2d03dbef93ac5b59961b32ab9c`.
+The episode JSON has no recorded run date.
+
+These checks map the [claim ledger](../data/claim_ledger.yaml) to the
+[numerical evidence table](manuscript/03_evidence.md#numerical-evidence).
+The [archived runner](https://github.com/docxology/active_torchference/blob/575e373dc816fcdd460010aedb7e85221b13746b/active_torchference/orchestrators/runner.py#L107-L135)
+defines the step count and the divisors used for both means.
+
+- `archived-navigation-steps` reads `steps` from the single saved episode.
+- `archived-navigation-mean-vfe` rounds `avg_vfe` to four decimal places. The runner computes it as `total_vfe / steps`.
+- `archived-navigation-mean-efe` rounds `avg_efe` to four decimal places. The runner computes it as `total_efe / steps`.
