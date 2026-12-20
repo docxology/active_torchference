@@ -53,7 +53,7 @@ Homepage = "https://github.com/docxology/active_torchference"
 Issues = "https://github.com/docxology/active_torchference/issues"
 
 [tool.setuptools]
-packages = ["active_torchference", "active_torchference.orchestrators"]
+packages = ["active_torchference", "active_torchference.orchestrators", "active_torchference.report"]
 
 [tool.black]
 line-length = 100
@@ -65,3 +65,6 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
 
+
+[tool.setuptools.package-data]
+"active_torchference.report" = ["*.html", "*.css", "*.js"]

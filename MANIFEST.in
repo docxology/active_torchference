@@ -1,4 +1,4 @@
 include Makefile pytest.ini check_installation.py run_all_examples.py
-recursive-include tests *.py
+recursive-include tests *.py *.cjs
 recursive-include examples *.py
 include validation/*.py

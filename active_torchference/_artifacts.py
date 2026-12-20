@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 
+from ._comparison import _RecordedFloat, _finite_json_float, _first_difference
 from .agent import ActiveInferenceAgent, _require_checkpoint_keys
 from .beliefs import GenerativeModel
 from .config import Config
@@ -36,25 +37,6 @@ class Episode:
     preferred_observations: list[list[float]]
     actions: list[list[float]]
     final_belief: list[float]
-
-
-def _finite_json_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"non-finite JSON number: {text}")
-    return value
-
-
-class _RecordedFloat(float):
-    """A validation float that retains its JSON token for exact comparison."""
-
-    __slots__ = ("token",)
-    token: str
-
-    def __new__(cls, token: str) -> "_RecordedFloat":
-        value = super().__new__(cls, _finite_json_float(token))
-        value.token = token
-        return value
 
 
 _NUMBER_TYPES = (int, float, _RecordedFloat)
@@ -363,8 +345,10 @@ def check_checkpoint(
     state = _read_checkpoint(path)
     _reject_checkpoint_cycles(state["config"].get("extra"))
     restore_config = validate_config(state["config"])
-    if config is not None and state["config"] != config:
-        raise ValueError("checkpoint configuration disagrees with config.json")
+    if config is not None:
+        pointer = _first_difference(state["config"], config)
+        if pointer is not None:
+            raise ValueError(f"checkpoint configuration disagrees with config.json at {pointer}")
 
     for name in _CHECKPOINT_MODELS:
         model = state["models"].get(name)

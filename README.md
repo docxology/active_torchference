@@ -16,6 +16,10 @@ See the [output guide](docs/OUTPUT_STRUCTURE.md) for the artifacts and
 for verifying demo collections with `--verify-root`. To run experiments
 in Python or restore just the agent state, see the [API reference](docs/API.md).
 
+For a [multi-seed study](docs/STUDIES.md), use `--seeds 7 13 19`. Verify
+the saved study, compare matching seeds across two settings, and explore
+episode traces in an offline HTML report with a downloadable CSV.
+
 The [documentation index](docs/README.md) links to the architecture and
 method guides. The [methods manuscript](docs/manuscript/README.md)
 describes the objectives and numerical checks.

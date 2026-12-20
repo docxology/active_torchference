@@ -56,3 +56,16 @@ from candidate action sampling. See the
 the [output guide](OUTPUT_STRUCTURE.md) for the settings needed to replay
 a run. Matching seeds is not a guarantee of bitwise equality across
 devices or software versions.
+
+## Studies and reports
+
+`cli.py` parses modes. `_experiment.py` owns shared run validation and execution.
+`study.py` reserves a fresh parent, creates a normal run per seed and calls
+`_verification.py` before aggregating. `_comparison.py` provides typed equality
+for saved configurations, checkpoints and trial results. The output manager
+installs a completed manifest atomically.
+
+The [paired comparison and report tools](STUDIES.md) consume verified studies.
+The comparison aligns seeds before subtraction. The report exporter reads
+only the selected diagnostics, checks trial fingerprints again and embeds
+the numerical traces and packaged browser assets in a single local file.
