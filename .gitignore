@@ -20,10 +20,12 @@ wheels/
 .installed.cfg
 *.egg
 
-# Virtual environments
+# Virtual environments and local library dependency resolution
 venv/
 env/
 ENV/
+.venv/
+/uv.lock
 
 # IDEs
 .vscode/
@@ -42,22 +44,29 @@ htmlcov/
 .ipynb_checkpoints/
 *.ipynb
 
-# Logs and data
-logs/
-*.log
-*.pkl
-*.pth
-
 # OS
 .DS_Store
 Thumbs.db
 
-# Experiment outputs
-results/
-checkpoints/
-*.gif
-*.mp4
-
-
-# Local virtual environments
-.venv/
+# Local experiment runs and generated artifacts (not the checked-in snapshots)
+/runs/
+/results/
+/logs/
+/checkpoints/
+/.validation-run/
+active-torchference-examples-*/
+/output/exp_[0-9]*/
+/output/**/config/*.json
+/output/**/data/*.json
+/output/**/logs/*.json
+/output/**/logs/*.log
+/output/**/metadata/*.json
+/output/**/visualizations/analysis_report.html
+/output/**/checkpoints/*.pt
+/output/**/checkpoints/*.pth
+/output/**/*.png
+/output/**/*.gif
+/output/**/*.mp4
+/validation/outputs/examples_run_*.json
+/validation/outputs/examples_run_*.txt
+/validation/outputs/*_validation.png

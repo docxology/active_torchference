@@ -14,4 +14,5 @@ Runnable demo scripts, each writing artifacts to `output/<name>/` via the orches
 - `complete_analysis_demo.py`, `comprehensive_fixes_demo.py` — broader end-to-end demos.
 
 ## Gotchas
-- Running a script creates/overwrites its `output/<name>/` directory — treat those trees as disposable.
+- Each direct run reserves `output/<name>/` or a uniquely suffixed sibling if that name is taken. Use the directory the script reports; checked-in output trees are historical snapshots.
+- Run `python run_all_examples.py` from the repository root for isolated runs with artifact validation.

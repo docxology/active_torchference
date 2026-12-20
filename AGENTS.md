@@ -12,11 +12,17 @@ repo, nested inside the docxology workspace).
 - `validation/` — explicit VFE/EFE validation scripts; artifacts in `validation/outputs/`.
 - `output/` — generated experiment artifacts (per-example subdirs).
 - `docs/manuscript/` — software methods manuscript source.
-- Root: `pyproject.toml`, `requirements.txt`, `Makefile`, `pytest.ini`, `check_installation.py`.
+- Root: `pyproject.toml` defines the package and the `[dev]` and `[test]` extras; `pytest.ini` configures pytest.
 
-## Commands (verify with pytest)
-- `pytest` from repo root (config in `pytest.ini`).
-- `python check_installation.py` — environment sanity check.
+## Commands (from the repository root)
+- `uv run --extra test pytest -q` — run the test suite.
+- `uv run python check_installation.py` — check the installation.
+- Run a seeded oscillator experiment in a fresh artifact directory:
+  ```sh
+  run_root=$(mktemp -d "${TMPDIR:-/tmp}/torchference.XXXXXX")
+  uv run active-torchference --environment oscillator --steps 3 --seed 42 --output-root "$run_root"
+  ```
+- See the [CPU quick start](docs/QUICKSTART.md) for interpreter and CPU wheel setup.
 
 ## Invariants
-- Output artifacts under `output/` and `validation/outputs/` are GENERATED — rerun the examples/validators rather than editing.
+- Output artifacts under `output/` and `validation/outputs/` are GENERATED — rerun the examples/validators in fresh artifact directories (or a disposable checkout for validation) rather than editing existing artifacts.
