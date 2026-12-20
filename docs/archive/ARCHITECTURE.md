@@ -1,5 +1,8 @@
 # Architecture Documentation
 
+> The [archive index](README.md#2026-12-20-documentation-of-the-historical-inference-methods)
+> explains the test coverage target and the scope of the VFE test below.
+
 ## Overview
 
 Active Torchference implements a modular Active Inference framework with clear separation of concerns and adherence to software engineering best practices.
