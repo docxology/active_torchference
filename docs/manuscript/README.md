@@ -10,4 +10,5 @@
 The [configuration](config.yaml), [preamble](preamble.md),
 [bibliography](references.bib), and [figure registry source](figure_registry.json)
 accompany the manuscript. Follow the [pinned build](../manuscript-build.md)
-to regenerate the figures and produce PDF and HTML.
+to produce PDF and HTML with either the archived figures or fresh plots from
+the CPU validators.
