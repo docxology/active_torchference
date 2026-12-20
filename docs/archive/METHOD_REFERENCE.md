@@ -4,7 +4,7 @@ Quick alphabetical reference for all public methods in Active Torchference.
 
 ## Table of Contents
 
-- [ActiveInferenceAgent](#activeinfererenceagent)
+- [ActiveInferenceAgent](#activeinferenceagent)
 - [BeliefState](#beliefstate)
 - [Config](#config)
 - [Environment Classes](#environment-classes)

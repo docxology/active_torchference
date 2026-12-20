@@ -29,3 +29,8 @@ a run also requires the generating source, runtime, and settings.
 See the [maintained output guide](../OUTPUT_STRUCTURE.md) for the current
 `.pt` checkpoint paths, `metadata/run.json`, and the saved-run verification
 and replay commands.
+
+## 2026-12-20: Archived method reference link
+
+The table of contents now points to the existing
+[ActiveInferenceAgent section](METHOD_REFERENCE.md#activeinferenceagent).
