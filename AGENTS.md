@@ -11,7 +11,8 @@ repo, nested inside the docxology workspace).
 - `tests/` — pytest suite (unit + integration, incl. free-energy validation).
 - `validation/` — explicit VFE/EFE validation scripts; artifacts in `validation/outputs/`.
 - `output/` — generated experiment artifacts (per-example subdirs).
-- `docs/manuscript/` — software methods manuscript source.
+- [`docs/`](docs/README.md) — user and developer guides, API reference, and historical documentation.
+- [`docs/manuscript/`](docs/manuscript/README.md) — software methods manuscript source.
 - Root: `pyproject.toml` defines the package and the `[dev]` and `[test]` extras; `pytest.ini` configures pytest.
 
 ## Commands (from the repository root)
