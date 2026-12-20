@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
+from matplotlib import font_manager
 from matplotlib.animation import FuncAnimation
 from PIL import Image, ImageChops
 
@@ -157,6 +158,11 @@ def test_single_observation_has_padding_without_goal(method, recwarn):
 def test_unsaved_beliefs_do_not_schedule_webagg_timer_and_can_be_saved(tmp_path):
     # The core is a real WebAgg backend with asyncio timers, but no Tornado server.
     # Isolate pyplot's backend selection and the event loop from the rest of pytest.
+    # Give the child a private config directory but reuse this interpreter's font
+    # inventory. A cold macOS system_profiler call can exceed the entire timeout
+    # before WebAgg starts. The animation and asyncio checks still run in full.
+    cache_file = tmp_path / f"fontlist-v{font_manager.FontManager.__version__}.json"
+    font_manager.json_dump(font_manager.fontManager, cache_file)
     script = dedent("""
         import asyncio
         import sys
