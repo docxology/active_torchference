@@ -34,3 +34,31 @@ and replay commands.
 
 The table of contents now points to the existing
 [ActiveInferenceAgent section](METHOD_REFERENCE.md#activeinferenceagent).
+
+## 2026-12-20 Documentation of the historical inference methods
+
+The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
+describes a coverage target above 90 percent and a test-driven development
+practice. The target is a development goal. The
+[historical VFE test](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/tests/test_free_energy.py#L15-L35)
+checks non-negativity on one fixture whose observation loss omits the Gaussian
+normalizing constant. A normalized continuous Gaussian density can exceed
+one, so its negative log likelihood can be negative. See the
+[maintained architecture guide](../ARCHITECTURE.md) and
+[numerical tests](../../tests/test_free_energy.py).
+
+The [archived belief and policy guide](BELIEF_AND_POLICY_UPDATES.md) describes
+the earlier fixed-step updates. That implementation stores `precision_prior`
+and adds the unweighted prior KL to the observation loss. The current
+implementation multiplies the KL by `precision_prior` and uses `prior_std`
+to set the prior's standard deviation. A fixed-size gradient step can
+increase VFE, and `vfe_final` is the last loss evaluated before an update.
+
+Both implementations repeat one sampled action across each candidate's
+rollout. The horizon sum gives each candidate's EFE, and the mean across
+candidates drives the policy update. `best_policy_idx` identifies the
+lowest-scoring sample. The agent chooses its action from the updated policy
+distribution. The evaluator reports `mean_efe`, and `plan()` reports that
+mean as `efe`. See the maintained [belief and policy guide](../BELIEF_AND_POLICY_UPDATES.md)
+and [method reference](../METHOD_REFERENCE.md#continuous-objectives) for the
+current scoring calculation.
