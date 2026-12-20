@@ -2,6 +2,8 @@
 
 See the maintained [API reference](API.md) for current interfaces and the
 [historical method listing](archive/METHOD_REFERENCE.md) for the earlier guide.
+The archived [ActiveInferenceAgent section](archive/METHOD_REFERENCE.md#activeinferenceagent)
+records the agent methods at that revision.
 
 ## Continuous objectives
 
