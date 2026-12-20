@@ -90,8 +90,17 @@ Invalid usage (including any other option except `--help`) exits `2`.
 The [multi-seed workflow](STUDIES.md#verify-the-evidence) groups ordinary
 runs under a parent containing `study.json`. Verify the whole folder with
 `--verify-study DIR`. Use `--compare-studies LEFT RIGHT` to compute descriptive
-differences after matching the seeds. Save the optional HTML and CSV outside
-the study so you can transport the original evidence independently.
+differences after matching the seeds. Add `--html pair.html` to create an
+interactive comparison outside both study directories. Omit `--html` to
+receive the full comparison as JSON. Keep the reports and CSV exports
+separate from the original evidence.
+
+For [isolated CPU runs](ISOLATION.md), `metadata/run.json` records the
+environment generator scheme and trial seed. Each episode JSON adds
+`initial_observation` before the first action. Transition arrays still
+contain one item per action. The study records the scheme once for the
+whole set and the comparison reports reset agreement without including
+the observation vectors.
 
 ## Python runs and demo artifacts
 

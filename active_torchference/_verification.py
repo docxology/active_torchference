@@ -21,6 +21,7 @@ from ._artifacts import (
     read_object,
 )
 from ._comparison import _first_difference
+from ._experiment import _new_environment
 from .config import Config
 from .environment import ContinuousEnvironment, GridWorld, OscillatorEnvironment
 
@@ -148,7 +149,10 @@ def _trajectory_checker(
     cpu.device = torch.device("cpu")
     environment: ContinuousEnvironment | GridWorld | OscillatorEnvironment
     name = options["environment"]
-    if name == "grid":
+    isolated = "environment_rng" in options
+    if isolated:
+        environment = _new_environment(cpu, options)
+    elif name == "grid":
         environment = GridWorld(cpu)
     elif name == "oscillator":
         environment = OscillatorEnvironment(cpu, noise_std=0)
@@ -164,8 +168,9 @@ def _trajectory_checker(
         fixed_goal = None if oscillator else environment.get_preferred_observation().tolist()
     action_axes = 2 if grid else environment.config.obs_dim
     roundoff = 4 * torch.finfo(environment.dtype).eps if oscillator or continuous else 0.0
-    # Allow rounding in CPU vs. accelerator movement/norm for the oscillator.
-    distance_tolerance = roundoff if oscillator else 0.0
+    # Different Torch CPU builds can round the same vector norm differently.
+    # Shared oscillator runs can also include accelerator movement roundoff.
+    distance_tolerance = roundoff if oscillator or isolated else 0.0
     # The continuous goal is one on each axis, but only used axes round in the update.
     position_roundoff = (
         roundoff * sqrt(min(action_axes, environment.config.action_dim)) if continuous else 0.0
@@ -180,7 +185,12 @@ def _trajectory_checker(
             raise ValueError(
                 f"{path}: {episode.steps} steps exceeds the episode step limit of {cap}"
             )
-        if oscillator:
+        if isolated:
+            if episode.initial_observation != environment.reset().tolist():
+                raise ValueError(f"{path}: initial_observation disagrees with isolated reset")
+        elif episode.initial_observation is not None:
+            raise ValueError(f"{path}: initial_observation requires isolated environment_rng")
+        elif oscillator:
             environment.reset()
         samples = zip(
             episode.preferred_observations, episode.actions, episode.observations, strict=True
@@ -203,7 +213,7 @@ def _trajectory_checker(
                 )
 
             distance = distances[offset + step]
-            if continuous:
+            if continuous and not isolated:
                 # Both distances are post-action. The reset and noisy observations
                 # do not establish the underlying position, but the goal is fixed.
                 if step:
@@ -231,7 +241,7 @@ def _trajectory_checker(
                     recorded = torch.tensor(
                         used, device=environment.device, dtype=environment.dtype
                     )
-                    if isinstance(environment, GridWorld) and step == 0:
+                    if not isolated and isinstance(environment, GridWorld) and step == 0:
                         environment.position = _grid_predecessor(
                             environment, observation, recorded, distance, metrics_path
                         )
@@ -239,6 +249,10 @@ def _trajectory_checker(
                     predicted, info = environment.step(recorded)
                 except (OverflowError, RuntimeError, ValueError) as exc:
                     raise ValueError(f"{path}: step {step}: {exc}") from exc
+                if isolated and observation != predicted.tolist():
+                    raise ValueError(
+                        f"{path}: step {step}: observation disagrees with isolated environment"
+                    )
                 if grid and observation != predicted.tolist():
                     raise ValueError(
                         f"{path}: step {step}: grid observation does not follow the action"
@@ -248,13 +262,19 @@ def _trajectory_checker(
                     distance,
                     expected_distance,
                     rel_tol=distance_tolerance,
-                    abs_tol=distance_tolerance,
+                    abs_tol=0.0 if isolated else distance_tolerance,
                 ):
                     raise ValueError(
                         f"{metrics_path}: {path.name} step {step}: distance_to_goal {distance} "
                         f"does not match {expected_distance} for the recorded movement"
                     )
-                done = info["done"]
+                # At the continuous goal boundary use the recorded distance
+                # after checking its agreement with the reconstructed norm.
+                done = (
+                    distance < 0.1 or step + 1 >= environment.max_steps
+                    if continuous
+                    else info["done"]
+                )
 
             if step + 1 < episode.steps:
                 if done:

@@ -108,6 +108,9 @@ class ExperimentRunner:
             "preferred_observations": [],
         }
 
+        if getattr(self.environment, "episode_seed", None) is not None:
+            episode_data["initial_observation"] = observation.detach().to("cpu", copy=True)
+
         for step in range(max_steps):
             preferred_obs = self.environment.get_preferred_observation()
             episode_data["preferred_observations"].append(

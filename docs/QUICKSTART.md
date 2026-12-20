@@ -83,6 +83,9 @@ Use the fresh `run_root` from the previous step.
 
 Open `study.html` from the output folder. The [study guide](STUDIES.md)
 covers paired comparisons, interpretation and exporting CSV data.
+To compare action selection, try the [two-policy example](ISOLATION.md).
+It uses `--isolate-environment` on both sides so an extra policy sample
+cannot shift the next episode's initial observation.
 
 ## Verify or replay a saved run
 

@@ -19,6 +19,10 @@ in Python or restore just the agent state, see the [API reference](docs/API.md).
 For a [multi-seed study](docs/STUDIES.md), use `--seeds 7 13 19`. Verify
 the saved study, compare matching seeds across two settings, and explore
 episode traces in an offline HTML report with a downloadable CSV.
+On CPU, [isolate the environment](docs/ISOLATION.md) in both studies
+to keep resets aligned when actions or episode lengths differ. Run
+`--compare-studies LEFT RIGHT --html pair.html` to check those resets,
+inspect both traces and see how the mean changes when you omit one seed.
 
 The [documentation index](docs/README.md) links to the architecture and
 method guides. The [methods manuscript](docs/manuscript/README.md)

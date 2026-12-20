@@ -8,6 +8,7 @@ from typing import Any, Optional, Tuple, Union
 import torch
 
 from active_torchference.config import Config
+from ._environment_stream import episode_key, episode_normal, validate_episode_seed
 
 
 def _coordinate_vector(value: torch.Tensor, name: str) -> torch.Tensor:
@@ -63,22 +64,40 @@ def _finite_real(value: float, name: str) -> float:
 
 
 def _new_position(
-    size: int, *, device: Union[torch.device, str], dtype: torch.dtype, random: bool
+    size: int,
+    *,
+    device: Union[torch.device, str],
+    dtype: torch.dtype,
+    random: bool,
+    generator: torch.Generator | None,
 ) -> torch.Tensor:
-    factory = torch.randn if random else torch.zeros
+    def create() -> torch.Tensor:
+        if not random:
+            return torch.zeros(size, device=device, dtype=dtype)
+        if generator is None:
+            return torch.randn(size, device=device, dtype=dtype)
+        return episode_normal(size, dtype, generator)
+
     if torch.is_inference_mode_enabled():
         # Persistent state must remain writable after the caller leaves inference mode.
         with torch.inference_mode(False):
-            position = factory(size, device=device, dtype=dtype)
+            position = create()
     else:
-        position = factory(size, device=device, dtype=dtype)
+        position = create()
     return position.mul_(0.5) if random else position
 
 
-def _observe_position(position: torch.Tensor, noise_std: float) -> torch.Tensor:
+def _observe_position(
+    position: torch.Tensor, noise_std: float, generator: torch.Generator | None
+) -> torch.Tensor:
     if noise_std == 0:
         return position.clone()
-    return torch.randn_like(position).mul_(noise_std).add_(position)
+    noise = (
+        torch.randn_like(position)
+        if generator is None
+        else episode_normal(position.numel(), position.dtype, generator)
+    )
+    return noise.mul_(noise_std).add_(position)
 
 
 class Environment(ABC):
@@ -88,18 +107,37 @@ class Environment(ABC):
     Provides observations to agent and processes actions.
     """
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, episode_seed: int | None = None):
         """
         Initialize environment.
 
         Args:
             config: Configuration object.
+            episode_seed: Optional unsigned 32-bit seed for private, per-reset CPU draws.
         """
         self.config = config
         self.device = config.device
         self.dtype = config.dtype
         self.state = None
         self.time_step = 0
+        if episode_seed is not None:
+            validate_episode_seed(self.device, episode_seed)
+        self._episode_seed = episode_seed
+        self._episode_count = 0
+        self._generator: torch.Generator | None = None
+
+    @property
+    def episode_seed(self) -> int | None:
+        """Root seed for private resets, or None when sharing the default stream."""
+        return self._episode_seed
+
+    def _begin_episode(self) -> None:
+        """Restart the optional private stream, regardless of the previous episode's length."""
+        if self._episode_seed is None:
+            return
+        key = episode_key(self._episode_seed, self._episode_count)
+        self._episode_count += 1
+        self._generator = torch.Generator(device="cpu").manual_seed(key)
 
     @abstractmethod
     def reset(self) -> torch.Tensor:
@@ -152,17 +190,23 @@ class ContinuousEnvironment(Environment):
     """
 
     def __init__(
-        self, config: Config, goal_position: Optional[torch.Tensor] = None, noise_std: float = 0.1
+        self,
+        config: Config,
+        goal_position: Optional[torch.Tensor] = None,
+        noise_std: float = 0.1,
+        *,
+        episode_seed: int | None = None,
     ):
         """
         Initialize continuous environment.
 
         Args:
             config: Configuration object.
+            episode_seed: Optional unsigned 32-bit seed for private, per-reset CPU draws.
             goal_position: Target position (defaults to one on each observed axis).
             noise_std: Observation noise standard deviation.
         """
-        super().__init__(config)
+        super().__init__(config, episode_seed=episode_seed)
 
         if goal_position is None:
             self.goal_position = torch.ones(config.obs_dim, device=self.device, dtype=self.dtype)
@@ -180,12 +224,17 @@ class ContinuousEnvironment(Environment):
 
     def reset(self) -> torch.Tensor:
         """Reset to random initial position."""
+        self._begin_episode()
         self.state = _new_position(
-            self.config.obs_dim, device=self.device, dtype=self.dtype, random=True
+            self.config.obs_dim,
+            device=self.device,
+            dtype=self.dtype,
+            random=True,
+            generator=self._generator,
         )
         self.time_step = 0
 
-        return _observe_position(self.state, self.noise_std)
+        return _observe_position(self.state, self.noise_std, self._generator)
 
     def step(self, action: torch.Tensor) -> Tuple[torch.Tensor, dict]:
         """
@@ -200,7 +249,7 @@ class ContinuousEnvironment(Environment):
         _move_position(self.state, action)
         self.time_step += 1
 
-        observation = _observe_position(self.state, self.noise_std)
+        observation = _observe_position(self.state, self.noise_std, self._generator)
         distance = torch.linalg.vector_norm(self.state - self.goal_position).item()
 
         info = {
@@ -225,17 +274,23 @@ class GridWorld(Environment):
     """
 
     def __init__(
-        self, config: Config, grid_size: int = 5, goal_position: Optional[Tuple[int, int]] = None
+        self,
+        config: Config,
+        grid_size: int = 5,
+        goal_position: Optional[Tuple[int, int]] = None,
+        *,
+        episode_seed: int | None = None,
     ):
         """
         Initialize grid world.
 
         Args:
             config: Configuration object.
+            episode_seed: Optional unsigned 32-bit seed for private, per-reset CPU draws.
             grid_size: Size of square grid.
             goal_position: Goal (x, y) coordinates.
         """
-        super().__init__(config)
+        super().__init__(config, episode_seed=episode_seed)
 
         if isinstance(grid_size, bool) or not isinstance(grid_size, Integral) or grid_size <= 0:
             raise ValueError("grid_size must be a positive integer")
@@ -258,10 +313,17 @@ class GridWorld(Environment):
 
     def reset(self) -> torch.Tensor:
         """Reset to random initial position."""
-        self.position = (
-            torch.randint(0, self.grid_size, (1,)).item(),
-            torch.randint(0, self.grid_size, (1,)).item(),
-        )
+        self._begin_episode()
+        if self._generator is None:
+            self.position = (
+                torch.randint(0, self.grid_size, (1,)).item(),
+                torch.randint(0, self.grid_size, (1,)).item(),
+            )
+        else:
+            x, y = torch.randint(
+                0, self.grid_size, (2,), device="cpu", generator=self._generator
+            ).tolist()
+            self.position = (x, y)
         self.time_step = 0
 
         observation = self._position_to_observation(self.position)
@@ -352,20 +414,27 @@ class OscillatorEnvironment(Environment):
     """
 
     def __init__(
-        self, config: Config, frequency: float = 0.1, amplitude: float = 2.0, noise_std: float = 0.1
+        self,
+        config: Config,
+        frequency: float = 0.1,
+        amplitude: float = 2.0,
+        noise_std: float = 0.1,
+        *,
+        episode_seed: int | None = None,
     ):
         """
         Initialize oscillator environment.
 
         Args:
             config: Configuration object.
+            episode_seed: Optional unsigned 32-bit seed for private, per-reset CPU draws.
             frequency: Oscillation frequency.
             amplitude: Oscillation amplitude.
             noise_std: Observation noise standard deviation.
         """
         frequency = _finite_real(frequency, "frequency")
         amplitude = _finite_real(amplitude, "amplitude")
-        super().__init__(config)
+        super().__init__(config, episode_seed=episode_seed)
         self.frequency = frequency
         self.amplitude = amplitude
         self.noise_std = _noise_std(noise_std)
@@ -373,19 +442,24 @@ class OscillatorEnvironment(Environment):
 
     def reset(self) -> torch.Tensor:
         """Reset environment."""
+        self._begin_episode()
         self.state = _new_position(
-            self.config.obs_dim, device=self.device, dtype=self.dtype, random=False
+            self.config.obs_dim,
+            device=self.device,
+            dtype=self.dtype,
+            random=False,
+            generator=self._generator,
         )
         self.time_step = 0
 
-        return _observe_position(self.state, self.noise_std)
+        return _observe_position(self.state, self.noise_std, self._generator)
 
     def step(self, action: torch.Tensor) -> Tuple[torch.Tensor, dict]:
         """Move along the first observed axes and advance the goal."""
         _move_position(self.state, action)
         self.time_step += 1
 
-        observation = _observe_position(self.state, self.noise_std)
+        observation = _observe_position(self.state, self.noise_std, self._generator)
         current_goal = self._get_current_goal()
         distance = torch.linalg.vector_norm(self.state - current_goal).item()
 

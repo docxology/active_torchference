@@ -16,8 +16,10 @@ import torch
 
 from ._artifacts import evidence_path, read_object, validate_config
 from ._comparison import _RecordedFloat, _first_difference
+from ._environment_stream import ENVIRONMENT_RNG
 from ._experiment import (
     _load_saved_settings,
+    _trial_options,
     _validate_device_availability,
     _validate_run_config,
     run_experiment,
@@ -126,6 +128,7 @@ def _manifest(root: Path, seeds: list[int], shared: dict[str, Any] | None = None
             raise ValueError(f"{child}: expected seed {seed}, found {options['seed']}")
         settings = {**options, "config": config.to_dict()}
         del settings["seed"], settings["config"]["seed"]
+        settings.pop("environment_seed", None)
         if shared is None:
             shared = settings
         elif (pointer := _first_difference(shared, settings)) is not None:
@@ -185,13 +188,16 @@ def run_study(
     episodes: int = 1,
     steps: int = 10,
     deterministic: bool = False,
+    isolate_environment: bool = False,
     output_root: str | Path = "output",
     name: str | None = None,
 ) -> dict[str, Any]:
     """Run at least two distinct unsigned 32-bit seeds in a fresh directory.
 
     The ordered seeds override the supplied config seed. Each trial starts
-    from new models and a new environment. A failed study retains any partial
+    from new models and a new environment. Set isolate_environment=True to
+    give each episode a private CPU environment generator whose draws do not
+    depend on agent sampling or earlier episodes. A failed study retains any partial
     evidence without publishing a completed manifest. The CPU generator
     state is restored on exit. Accelerator runs may reseed accelerator RNGs.
     """
@@ -202,7 +208,9 @@ def run_study(
         "max_steps_per_episode": steps,
         "deterministic": deterministic,
     }
-    validate_run_options({**options, "seed": seeds[0]})
+    if isolate_environment is True:
+        options["environment_rng"] = ENVIRONMENT_RNG
+    validate_run_options(_trial_options(options, seeds[0]))
     if config is None:
         config = Config()
     if not isinstance(config, Config):
@@ -210,7 +218,7 @@ def run_study(
     values = config.to_dict()
     del values["seed"]
     base = validate_config({**values, "seed": seeds[0]})
-    _validate_run_config(base, environment)
+    _validate_run_config(base, environment, isolate_environment=isolate_environment)
     _validate_device_availability(base)
     root = _reserve_study_directory(Path(output_root).absolute(), name)
 
@@ -218,7 +226,7 @@ def run_study(
         for seed in seeds:
             trial = Config.from_dict({**values, "seed": seed}, apply_seed=False)
             try:
-                run_experiment(trial, {**options, "seed": seed}, root, f"seed-{seed}")
+                run_experiment(trial, _trial_options(options, seed), root, f"seed-{seed}")
             except (OSError, ArithmeticError, RuntimeError, ValueError) as exc:
                 raise RuntimeError(f"{root}: trial seed {seed} failed: {exc}") from exc
 
