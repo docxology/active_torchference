@@ -8,9 +8,14 @@ from typing import Any
 import torch
 
 from ._artifacts import evidence_path, read_object, validate_config
+from ._environment_stream import ENVIRONMENT_RNG, validate_episode_seed
 from .agent import ActiveInferenceAgent
 from .config import Config
-from .environment import ContinuousEnvironment, GridWorld, OscillatorEnvironment
+from .environment import (
+    ContinuousEnvironment,
+    GridWorld,
+    OscillatorEnvironment,
+)
 from .orchestrators.logger import Logger
 from .orchestrators.runner import ExperimentRunner
 from .output_manager import OutputManager
@@ -31,7 +36,13 @@ _RUN_OPTION_TYPES = {
 }
 
 
-def _validate_run_config(config: Config, environment: str) -> None:
+def _validate_run_config(
+    config: Config, environment: str, *, isolate_environment: bool = False
+) -> None:
+    if type(isolate_environment) is not bool:
+        raise ValueError("isolate_environment must be a boolean")
+    if isolate_environment:
+        validate_episode_seed(config.device, config.seed)
     for field_name in ("hidden_dim", "action_dim", "obs_dim", "num_rollouts", "horizon"):
         if getattr(config, field_name) > _MAX_TENSOR_DIM:
             raise ValueError(
@@ -72,14 +83,35 @@ def _validate_cpu_rollout_storage(config: Config) -> None:
             )
 
 
+def _trial_options(settings: dict[str, Any], seed: int) -> dict[str, Any]:
+    """Bind both random streams to the same trial seed in isolated mode."""
+    options = {**settings, "seed": seed}
+    if "environment_rng" in settings:
+        options["environment_seed"] = seed
+    return options
+
+
 def validate_run_options(options: dict[str, Any]) -> None:
     if missing := _RUN_OPTION_TYPES.keys() - options.keys():
         raise ValueError(f"missing fields: {sorted(missing)}")
-    if unexpected := options.keys() - _RUN_OPTION_TYPES.keys():
+    stream_keys = {"environment_rng", "environment_seed"}
+    if unexpected := options.keys() - _RUN_OPTION_TYPES.keys() - stream_keys:
         raise ValueError(f"unexpected fields: {sorted(unexpected)}")
     for key, expected_type in _RUN_OPTION_TYPES.items():
         if type(options[key]) is not expected_type:
             raise ValueError(f"{key} must be of type {expected_type.__name__}")
+    if stream_keys.intersection(options):
+        if not stream_keys.issubset(options):
+            raise ValueError("environment_rng and environment_seed must be supplied together")
+        if (
+            type(options["environment_seed"]) is not int
+            or options["environment_seed"] != options["seed"]
+        ):
+            raise ValueError("environment_seed must be an integer matching the trial seed")
+        if options["environment_rng"] != ENVIRONMENT_RNG:
+            raise ValueError(f"unsupported environment_rng, expected {ENVIRONMENT_RNG!r}")
+        if options["episodes"] > 2**32:
+            raise ValueError("isolated environment supports at most 2**32 episodes")
     if options["environment"] not in _ENVIRONMENTS:
         raise ValueError(f"unknown environment {options['environment']!r}")
     for key in ("episodes", "max_steps_per_episode"):
@@ -104,7 +136,9 @@ def _load_saved_settings(source: Path) -> tuple[Config, dict[str, Any]]:
             if values["seed"] != options["seed"]:
                 raise ValueError("seed does not match run metadata")
         config = validate_config(values)
-        _validate_run_config(config, options["environment"])
+        _validate_run_config(
+            config, options["environment"], isolate_environment="environment_rng" in options
+        )
     except ValueError as exc:
         raise ValueError(f"{config_path}: {exc}") from exc
     return config, options
@@ -135,6 +169,7 @@ def _summarize(
 ) -> dict[str, Any]:
     return {
         "experiment_dir": str(experiment_dir),
+        **({"environment_rng": options["environment_rng"]} if "environment_rng" in options else {}),
         "environment": options["environment"],
         "episodes": options["episodes"],
         "total_steps": len(metrics["timesteps"]),
@@ -142,6 +177,15 @@ def _summarize(
         "vfe_mean": mean(metrics["vfe"]),
         "efe_mean": mean(metrics["efe"]),
     }
+
+
+def _new_environment(
+    config: Config, options: dict[str, Any]
+) -> ContinuousEnvironment | GridWorld | OscillatorEnvironment:
+    """Use exactly the same constructor for execution and isolated trajectory checks."""
+    return _ENVIRONMENTS[options["environment"]](
+        config, episode_seed=options.get("environment_seed")
+    )
 
 
 def run_experiment(
@@ -154,7 +198,7 @@ def run_experiment(
             torch.default_generator.manual_seed(options["seed"])
         else:
             torch.manual_seed(options["seed"])
-        environment = _ENVIRONMENTS[options["environment"]](config)
+        environment = _new_environment(config, options)
         agent = ActiveInferenceAgent(config)
     except (OSError, ValueError, FloatingPointError, OverflowError, RuntimeError) as exc:
         raise RuntimeError(f"cannot initialize experiment: {exc}") from exc

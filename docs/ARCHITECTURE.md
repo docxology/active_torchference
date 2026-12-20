@@ -41,9 +41,16 @@ generators, not a private generator owned by an agent or environment.
 Construct the seeded config before initializing the agent and starting
 the episode. Initialization, candidate sampling, and stochastic
 environment resets or observation noise can all consume those generators.
-Other Torch draws in the same process can change the result; seeding does
-not set Python's or NumPy's RNG. An episode reset resets simulation and
-inference state, not the RNGs.
+Other Torch draws in the same process can change the result. Python and
+NumPy have separate generators. By default, an episode reset leaves the
+shared random stream in place.
+
+[Environment isolation](ISOLATION.md) gives each CPU episode a private
+generator. `_environment_stream.py` derives its seed from the trial seed
+and episode index. The runner records the first observation before the
+agent acts. During verification, a fresh environment replays saved actions
+and checks the resulting observations and distances. Agent inference is
+unnecessary for this check.
 
 `deterministic=True` (CLI `--deterministic`) selects the policy mean at
 execution; it does not disable candidate sampling or environment noise,
@@ -66,6 +73,8 @@ for saved configurations, checkpoints and trial results. The output manager
 installs a completed manifest atomically.
 
 The [paired comparison and report tools](STUDIES.md) consume verified studies.
-The comparison aligns seeds before subtraction. The report exporter reads
-only the selected diagnostics, checks trial fingerprints again and embeds
-the numerical traces and packaged browser assets in a single local file.
+`study_comparison.py` aligns seeds, tests reset agreement for isolated
+trials and computes differences. Both exporters use `report/_evidence.py`
+to select diagnostics, recheck trial fingerprints and embed numerical
+traces and browser assets in a single file. `paired_report.py` computes
+sensitivity on the paired differences before rounding for display.
