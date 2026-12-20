@@ -1,5 +1,8 @@
 # Belief State and Policy Updates
 
+> The [archive index](README.md#2026-12-20-documentation-of-the-historical-inference-methods)
+> explains the historical belief and policy calculations and links to the maintained guide.
+
 ## Overview
 
 This document explains how Active Torchference correctly implements:
