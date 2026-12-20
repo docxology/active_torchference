@@ -16,9 +16,13 @@ and logger from `active_torchference.orchestrators`.
 
 The [study API](STUDIES.md#python-api) exposes `study.run_study` and
 `study.verify_study` for verified multi-seed evidence,
-`study_comparison.compare_studies` for paired differences, and
-`study_report.write_study_report` for portable charts. Import these modules
-from `active_torchference` when you need study tools.
+`study_comparison.compare_studies` for paired differences,
+`study_report.write_study_report` for one study and
+`paired_report.write_paired_report(left, right, destination)` for two.
+Each exporter writes a new standalone HTML file outside the input directories.
+To [match environmental draws](ISOLATION.md), pass `isolate_environment=True`
+to both calls to `run_study` on CPU. For an environment you drive yourself,
+pass `episode_seed` to the constructor and call `reset()` once per episode.
 
 See [architecture](ARCHITECTURE.md) for the agent/environment interaction
 and [belief and policy updates](BELIEF_AND_POLICY_UPDATES.md) for scoring

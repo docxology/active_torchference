@@ -9,13 +9,16 @@ from secrets import randbits
 from stat import S_ISDIR
 
 from ._artifacts import _JSON_NESTING_ERROR, read_object
+from ._environment_stream import ENVIRONMENT_RNG
 from ._experiment import (
     _ENVIRONMENTS,
     _load_saved_settings,
     _summarize,
+    _trial_options,
     _validate_device_availability,
     _validate_run_config,
     run_experiment,
+    validate_run_options,
 )
 from .config import Config
 from .output_manager import _validate_basename
@@ -27,7 +30,7 @@ class _Once(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if hasattr(namespace, self.dest):
             parser.error(f"{option_string} may only be supplied once")
-        setattr(namespace, self.dest, values)
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
 
 def _positive_int(value: str) -> int:
@@ -40,15 +43,17 @@ def _positive_int(value: str) -> int:
     return count
 
 
-def _load_config(path: Path | None, seed: int | None, environment: str) -> Config:
+def _load_config(
+    path: Path | None, seed: int | None, environment: str, *, isolate_environment: bool
+) -> Config:
     try:
         values = read_object(path) if path is not None else {}
         if seed is not None:
             values["seed"] = seed
         elif values.get("seed") is None:
-            values["seed"] = randbits(63)
+            values["seed"] = randbits(32 if isolate_environment else 63)
         config = Config.from_dict(values, apply_seed=False)
-        _validate_run_config(config, environment)
+        _validate_run_config(config, environment, isolate_environment=isolate_environment)
     except RecursionError as exc:
         raise ValueError(f"{path}: {_JSON_NESTING_ERROR}") from exc
     except (TypeError, ValueError) as exc:
@@ -148,11 +153,18 @@ def _compare(parser: argparse.ArgumentParser, left: Path, right: Path) -> int:
     return 0 if difference is None else 1
 
 
-def _compare_studies(parser: argparse.ArgumentParser, left: Path, right: Path) -> int:
-    from .study_comparison import compare_studies
-
+def _compare_studies(
+    parser: argparse.ArgumentParser, left: Path, right: Path, *, html: Path | None
+) -> int:
     try:
-        result = compare_studies(left, right)
+        if html is None:
+            from .study_comparison import compare_studies
+
+            result = compare_studies(left, right)
+        else:
+            from .paired_report import write_paired_report
+
+            result = write_paired_report(left, right, html)
         print(json.dumps(result, allow_nan=False))
     except (OSError, ArithmeticError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"{parser.prog}: error: cannot compare studies: {exc}\n")
@@ -207,6 +219,12 @@ def _parser() -> argparse.ArgumentParser:
         "--deterministic", action="store_true", help="select actions deterministically"
     )
     parser.add_argument(
+        "--isolate-environment",
+        action=_Once,
+        nargs=0,
+        help="use a private CPU stream per episode for resets and observation noise",
+    )
+    parser.add_argument(
         "--replay",
         type=Path,
         action=_Once,
@@ -234,7 +252,7 @@ def _parser() -> argparse.ArgumentParser:
         nargs=2,
         action=_Once,
         metavar=("LEFT", "RIGHT"),
-        help="verify two studies and summarize right minus left by matched seed",
+        help="compare matched seeds (right minus left), optionally writing a report with --html",
     )
     parser.add_argument(
         "--verify-study",
@@ -265,9 +283,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
         paths = supplied.pop(mode)
         html = None
-        if mode == "report_study":
+        if mode in ("report_study", "compare_studies"):
             html = supplied.pop("html", None)
-            if html is None:
+            if mode == "report_study" and html is None:
                 parser.error("--report-study requires --html")
         _reject_overrides(parser, mode, supplied)
         if mode == "compare":
@@ -275,10 +293,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if mode == "verify":
             return _verify(parser, paths)
         if mode == "compare_studies":
-            return _compare_studies(parser, *paths)
+            return _compare_studies(parser, *paths, html=html)
         return _read_study(parser, paths, html)
     if "html" in supplied:
-        parser.error("--html requires --report-study")
+        parser.error("--html requires --report-study or --compare-studies")
 
     replay = supplied.pop("replay", None)
     output_root = supplied.pop("output_root", Path("output"))
@@ -286,6 +304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if replay is not None:
         _reject_overrides(parser, "replay", supplied)
 
+    isolate_environment = supplied.pop("isolate_environment", False)
     seeds = supplied.pop("seeds", None)
     if seeds is not None and "seed" in supplied:
         parser.error("--seeds cannot be combined with --seed")
@@ -299,14 +318,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             environment_name = supplied.get("environment", "continuous")
             seed = supplied.get("seed") if seeds is None else seeds[0]
-            config = _load_config(supplied.get("config"), seed, environment_name)
+            config = _load_config(
+                supplied.get("config"),
+                seed,
+                environment_name,
+                isolate_environment=isolate_environment,
+            )
             run_options = {
                 "environment": environment_name,
                 "episodes": supplied.get("episodes", 1),
                 "max_steps_per_episode": supplied.get("steps", 10),
                 "deterministic": supplied.get("deterministic", False),
-                "seed": config.seed,
             }
+            if isolate_environment:
+                run_options["environment_rng"] = ENVIRONMENT_RNG
+            run_options = _trial_options(run_options, config.seed)
+            validate_run_options(run_options)
         _validate_device_availability(config)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         description = "replay settings" if replay is not None else "configuration"
@@ -330,6 +357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 episodes=run_options["episodes"],
                 steps=run_options["max_steps_per_episode"],
                 deterministic=run_options["deterministic"],
+                isolate_environment=isolate_environment,
                 output_root=output_root,
                 name=name,
             )

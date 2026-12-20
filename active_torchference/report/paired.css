@@ -1,0 +1,75 @@
+:root {--blue:#145ba8; --orange:#bd4d20; --ink:#102943; --muted:#586e83; --rule:#dbe4eb}
+body {background:#f3f6f8}
+header {background:#102943}
+main,header .line {width:min(1290px,94%)}
+.title {margin:1.65rem 0 1.1rem}
+.setup,.setup ul,.toolbar,.values,.key,.scrub,#cursor,#signs {display:flex; flex-wrap:wrap; align-items:center; gap:.65rem}
+.setup {border-block:1px solid var(--rule); padding:.7rem 0; font-size:.87rem}
+.setup ul {list-style:none; margin:0; padding:0; color:var(--muted); overflow-wrap:anywhere}
+.setup li {background:#e6edf4; padding:.32rem .65rem; border-radius:6px}
+.setup code {color:var(--ink); font-size:.84rem}
+.toolbar {margin:1.1rem 0}
+article,.panel {padding:1.25rem 1.35rem; border-radius:13px; min-width:0}
+article strong {font-size:clamp(1.38rem,2.25vw,2rem)}
+.cards article:first-child {background:#143d67}
+.cards article:first-child span,.cards article:first-child small {color:#ddedfc}
+#meaning,.instruction {margin:.55rem 0 0}
+.workspace {display:grid; grid-template-columns:1fr 1.13fr; gap:1rem}
+.axis,.seed {display:grid; grid-template-columns:minmax(4.2rem,1fr) minmax(4rem,3fr) minmax(6rem,1fr);
+ gap:.8rem; align-items:center; text-align:left; width:100%; padding:.45rem .65rem}
+.axis {font-size:.74rem; margin-top:.65rem; color:var(--muted)}
+.axis div {display:flex; justify-content:space-between}
+.axis>span:last-child,.seed>span:last-child {text-align:right}
+#seeds {max-height:18rem; overflow:auto; scrollbar-width:thin; padding:2px}
+.seed {font-size:.9rem; background:white; border:1px solid transparent; margin:2px 0; color:var(--ink); font-variant-numeric:tabular-nums}
+.seed>span {overflow-wrap:anywhere}
+.seed:hover,.seed[aria-pressed=true] {background:#edf4fd; border-color:#a6c7ed}
+.seed:focus-visible {outline-offset:-2px}
+.bar {background:#f0f3f6; position:relative; height:13px; border-radius:3px}
+.bar::before {content:""; position:absolute; width:1px; left:50%; top:-4px; bottom:-4px; background:#8b9aab}
+.bar i {position:absolute; inset-block:0; border-radius:3px}
+#signs {justify-content:space-between; color:var(--muted); font-size:.81rem; padding:.85rem 0; border-bottom:1px solid var(--rule)}
+.sensitivity {font-size:.88rem}
+h3 {font-size:1rem; letter-spacing:-.01em; margin:1rem 0 .55rem}
+#without svg {display:block; width:100%; height:42px}
+#without p {margin-top:.35rem}
+.left {color:var(--blue)}
+.right {color:var(--orange)}
+.values {background:#f2f6fa; justify-content:space-between; padding:.7rem 1rem; margin-top:.85rem; border-radius:10px}
+.values span {font-size:.78rem; color:var(--muted)}
+.values b {display:block; font-size:1.15rem; font-weight:620}
+.chartlabel {margin:1.1rem 0 .35rem}
+.key {font-size:.84rem; font-weight:600; gap:1rem}
+.key span::before {content:""; display:inline-block; vertical-align:middle; width:1.4rem; margin-right:.4rem; border-bottom:3px solid}
+.key .right::before {border-bottom-style:dashed}
+#plot {width:100%; height:clamp(230px,30vh,350px); cursor:crosshair; overflow:visible}
+#plot text {font-size:11px}
+.scrub {flex-wrap:nowrap; padding:.5rem 0}
+#stepNo {min-width:2ch}
+#cursor {font-size:.88rem; justify-content:space-between; font-variant-numeric:tabular-nums}
+@media(max-width:960px) {
+  .workspace {grid-template-columns:1fr}
+  .cards {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .toolbar {gap:.45rem}
+  .panel,article {padding:1rem}
+}
+@media(max-width:500px) {
+  .toolbar label {width:100%}
+  .toolbar select {flex:1; min-width:0}
+  .title h1 {margin-top:.45rem}
+  .setup code {font-size:.74rem}
+  .axis,.seed {grid-template-columns:minmax(3.5rem,1fr) 2fr minmax(4.4rem,1fr); gap:.3rem; padding:.45rem .32rem}
+  .seed {font-size:.79rem}
+  .values {padding:.7rem .6rem}
+  .values b {font-size:.97rem}
+}
+@media print {
+  .toolbar button,.scrub {display:none}
+  .workspace {display:block}
+  .cards {grid-template-columns:repeat(4,1fr)}
+  #seeds {max-height:none}
+  .cards article:first-child,.cards article:first-child span,.cards article:first-child small {background:white; color:#102943}
+  #plot {height:200px}
+  .seed,.bar {print-color-adjust:exact}
+}
+.alignment { color:#3e576e; margin-left:auto; font-size:.84rem }

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>$title · Paired study</title>
+<style>$style</style>
+</head>
+<body>
+<header><div class="line">
+  <div class="brand">
+    <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+      <circle cx="18" cy="18" r="16" opacity=".35"/><path d="M1 18H7L13 5L20 31L27 13L30 18H35"/>
+    </svg>Active Torchference
+  </div>
+  <span class="badge">✓ Both studies verified at export</span>
+</div></header>
+<main>
+  <div class="title"><div><div class="eyebrow">$title environment</div><h1>Paired study</h1></div>
+    <div class="meta">$count matched seeds · $episodes episodes per seed<br>Up to $steps steps per episode · $mode</div>
+  </div>
+  <section class="setup">
+    <strong>Left → Right</strong><ul>$settings</ul><span class="alignment">$alignment</span>
+  </section>
+  <div id="interactive" hidden>
+    <div class="line toolbar">
+      <label>Compare <select id="metric" aria-label="Summary metric"></select></label>
+      <button id="csv">Download pairs ↓</button>
+    </div>
+    <div id="cards" class="cards" aria-live="polite"></div>
+    <p id="meaning"></p>
+    <div class="workspace">
+      <section class="panel">
+        <div class="line"><h2>Change by seed</h2>
+          <select id="order" aria-label="Sort seeds">
+            <option value="magnitude">Largest change first</option>
+            <option value="seed">Seed order</option>
+            <option value="signed">Most negative first</option>
+          </select>
+        </div>
+        <p class="instruction">Select a seed to inspect its two traces.</p>
+        <div class="axis"><span>Seed</span><div><span>−</span><span>0</span><span>+</span></div><span>Right − left</span></div>
+        <div id="seeds"></div>
+        <div id="signs"></div>
+        <div class="sensitivity">
+          <h3>How much does one seed matter?</h3>
+          <div id="without" aria-live="polite"></div>
+          <p>Each point omits one seed. The range describes sensitivity to this sample. It is not a confidence interval.</p>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="line"><h2 id="selection">Trial detail</h2>
+          <label>Episode <select id="episode"></select></label>
+        </div>
+        <div id="values" class="values"></div>
+        <p class="instruction">These seed values summarize every episode. The trace shows the selected episode.</p>
+        <div class="line chartlabel">
+          <label>Trace <select id="trace">
+            <option value="distance_to_goal">Distance to goal</option>
+            <option value="vfe">VFE</option>
+            <option value="efe">EFE</option>
+          </select></label>
+          <div class="key"><span class="left">Left</span><span class="right">Right</span></div>
+        </div>
+        <svg id="plot" role="img" aria-label="Observed step traces for the selected seed and episode"></svg>
+        <label class="scrub">Step <output id="stepNo"></output>
+          <input aria-label="Observed step" type="range" min="1" id="step"></label>
+        <div id="cursor" aria-live="polite"></div>
+        <p>Steps start at 1. Dots mark the last recorded step. Shorter episodes end without padding.</p>
+      </section>
+    </div>
+  </div>
+  <noscript>Enable JavaScript for interactive plots. The table lists the differences for every seed.</noscript>
+  <section class="panel">
+    <h2>All differences</h2>
+    <p>Each value is right minus left. Goal rate uses fractions and is omitted for the moving target.</p>
+    <div class="table" tabindex="0" role="region" aria-label="Right minus left for each metric">
+      <table><thead><tr><th scope="col">Seed</th>$headers</tr></thead><tbody>$rows</tbody></table>
+    </div>
+  </section>
+  <details class="panel">
+    <summary>Method and evidence</summary>
+    <p>$caution</p>
+    <p>These differences are descriptive. Each seed receives equal weight. The standard deviation is the
+       population standard deviation of the paired differences. The median is computed on the differences.</p>
+    <p>Time limits alone do not count as goal attainment. Distance is Manhattan on the grid and Euclidean
+       otherwise. VFE is recorded before the final belief update. EFE is the agent's expected free energy.</p>
+    <p>The exporter verified each trial and recomputed the summaries. The SHA-256 values identify the two
+       study manifests at export. Recheck the original studies if either changes.</p>
+    <div class="eyebrow">Left · study.json</div><code>$left_hash</code>
+    <div class="eyebrow">Right · study.json</div><code>$right_hash</code>
+  </details>
+</main>
+<script id="data" type="application/json">$payload</script>
+<script>$script</script>
+</body>
+</html>

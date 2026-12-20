@@ -37,6 +37,7 @@ class Episode:
     preferred_observations: list[list[float]]
     actions: list[list[float]]
     final_belief: list[float]
+    initial_observation: list[float] | None = None
 
 
 _NUMBER_TYPES = (int, float, _RecordedFloat)
@@ -143,6 +144,17 @@ def _parse_episode(episode: dict, config: dict | None) -> Episode:
     done = episode.get("done")
     if type(done) is not bool:
         raise ValueError("done must be a boolean")
+    if "initial_observation" in episode:
+        initial = episode["initial_observation"]
+        if (
+            not isinstance(initial, list)
+            or not initial
+            or (config is not None and len(initial) != config["obs_dim"])
+            or not all(map(_number, initial))
+        ):
+            raise ValueError(
+                "initial_observation must be a finite vector of the configured dimension"
+            )
     for key, dimension in (
         ("observations", "obs_dim"),
         ("preferred_observations", "obs_dim"),
@@ -178,6 +190,7 @@ def _parse_episode(episode: dict, config: dict | None) -> Episode:
         preferred_observations=episode["preferred_observations"],
         actions=episode["actions"],
         final_belief=episode["beliefs"][-1],
+        initial_observation=episode.get("initial_observation"),
     )
 
 
