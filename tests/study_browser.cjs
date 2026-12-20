@@ -21,7 +21,7 @@ test('study report works offline with a mouse, keyboard and narrow viewport', as
   assert.equal(await lines.count(),data.runs.length);
   for (const field of ['vfe','efe','distance_to_goal']) {
     await page.selectOption('#metric',field);
-    await page.selectOption('#episode',String(data.episodes-1));
+    await page.selectOption('#episode',{value:String(data.episodes-1)});
     const end = data.runs[0].traces.timesteps.lastIndexOf(0);
     const value = data.runs[0].traces[field][end];
     if (await page.isEnabled('#step')) await page.press('#step','Home');

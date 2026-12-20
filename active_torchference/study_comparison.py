@@ -6,7 +6,10 @@ from pathlib import Path
 from sys import float_info
 from typing import Any
 
-from .study import _METRICS, _aggregate, verify_study
+from ._artifacts import evidence_path, read_object
+from ._environment_stream import episode_key
+from ._verification import _episode_paths
+from .study import _METRICS, _aggregate, evidence_sha256, verify_study
 
 _MISSING = object()
 _MATCHED_OPTIONS = ("environment", "episodes", "max_steps_per_episode")
@@ -33,6 +36,8 @@ def _settings_differences(left: Any, right: Any, pointer: str) -> Iterator[dict[
 
 
 def _matched_seeds(left: dict, right: dict) -> list[int]:
+    if left.get("environment_rng") != right.get("environment_rng"):
+        raise ValueError("incompatible environment_rng: both studies must use the same mode")
     for key in _MATCHED_OPTIONS:
         if left[key] != right[key]:
             raise ValueError(f"incompatible {key}: {left[key]!r} vs {right[key]!r}")
@@ -64,14 +69,50 @@ def _deltas(left: dict, right: dict) -> dict[str, float | int | None]:
 def compare_studies(left: str | Path, right: str | Path) -> dict[str, Any]:
     """Verify both trusted studies and summarize RIGHT minus LEFT for each matched seed.
 
-    Require equal environments, observation/action dimensions, episode counts,
+    Require equal environments, RNG modes, observation/action dimensions, episode counts,
     step budgets and seed sets. Other config and deterministic-mode differences
     are returned as JSON Pointers and their corresponding values. Missing sides
     are omitted. Sign counts describe the raw deltas, with no directional
     preference or statistical inference. Each seed contributes equally.
     """
-    baseline = verify_study(left)
-    candidate = verify_study(right)
+    return _compare_verified(verify_study(left), verify_study(right))
+
+
+def _reset_alignment(left: dict, right: dict, seeds: list[int]) -> dict:
+    """Measure actual reset agreement without exporting the observation vectors."""
+    streams = set()
+    mismatches = []
+    episodes = left["episodes"]
+    sides = [
+        (Path(study["study_dir"]), {r["seed"]: r for r in study["runs"]}) for study in (left, right)
+    ]
+    for seed in seeds:
+        children = [root / runs[seed]["directory"] for root, runs in sides]
+        paths = [_episode_paths(child, episodes) for child in children]
+        for index, files in enumerate(zip(*paths, strict=True)):
+            streams.add(episode_key(seed, index))
+            resets = []
+            for child, path in zip(children, files, strict=True):
+                episode = read_object(evidence_path(child, path))
+                if "initial_observation" not in episode:
+                    raise ValueError(f"{path}: missing initial_observation")
+                resets.append(episode["initial_observation"])
+            if resets[0] != resets[1]:
+                mismatches.append({"seed": seed, "episode": index + 1})
+        for child, (_, runs) in zip(children, sides, strict=True):
+            if evidence_sha256(child, episodes) != runs[seed]["evidence_sha256"]:
+                raise ValueError(f"Trial changed during comparison: {child}")
+    total = len(seeds) * episodes
+    return {
+        "total": total,
+        "matching": total - len(mismatches),
+        "distinct_streams": len(streams),
+        "mismatches": mismatches,
+    }
+
+
+def _compare_verified(baseline: dict, candidate: dict) -> dict[str, Any]:
+    """Compare verified summaries and check the paired reset vectors for isolated runs."""
     seeds = _matched_seeds(baseline, candidate)
     left_by_seed = {run["seed"]: run for run in baseline["runs"]}
     right_by_seed = {run["seed"]: run for run in candidate["runs"]}
@@ -90,10 +131,15 @@ def compare_studies(left: str | Path, right: str | Path) -> dict[str, Any]:
         )
 
     return {
+        **(
+            {"reset_alignment": _reset_alignment(baseline, candidate, seeds)}
+            if "environment_rng" in baseline
+            else {}
+        ),
         "left": baseline["study_dir"],
         "right": candidate["study_dir"],
         "verified": True,
-        **{key: baseline[key] for key in _MATCHED_OPTIONS},
+        **{key: baseline[key] for key in (*_MATCHED_OPTIONS, "environment_rng") if key in baseline},
         "seeds": seeds,
         "settings_differences": [
             difference

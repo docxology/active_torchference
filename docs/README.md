@@ -4,6 +4,8 @@
   perception, planning, and action cycle.
 - [Multi-seed studies](STUDIES.md) walks through a paired experiment,
   offline charts, CSV export and the interpretation of seed variation.
+- [Match environmental draws](ISOLATION.md) explains how to hold CPU resets
+  and observation noise steady across policies and check the saved evidence.
 
 - [Architecture](ARCHITECTURE.md) explains the runtime and data flow.
 - [API reference](API.md) describes the principal interfaces.
