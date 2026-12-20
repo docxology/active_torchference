@@ -1,11 +1,32 @@
 """Unified output management for all experiment artifacts."""
 
+from contextlib import contextmanager
 from datetime import datetime
 from os import fspath
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 from typing import Optional
 from uuid import uuid4
+
+
+@contextmanager
+def _atomic_output(path: Path, *, binary: bool = False):
+    temporary = NamedTemporaryFile(
+        mode="wb" if binary else "w",
+        encoding=None if binary else "utf-8",
+        dir=path.parent,
+        delete=False,
+    )
+    temporary_path = Path(temporary.name)
+    replaced = False
+    try:
+        with temporary:
+            yield temporary
+        temporary_path.replace(path)
+        replaced = True
+    finally:
+        if not replaced:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _validate_basename(value: str | Path, label: str) -> str:
@@ -32,6 +53,15 @@ def reserve_run_directory(experiment_name: str, *, output_root: str | Path = "./
     except FileExistsError:
         return root / Path(mkdtemp(prefix=f"{name}-", dir=root)).name
     return run_dir
+
+
+def _reserve_study_directory(output_root: Path, name: str | None) -> Path:
+    """Reserve a new parent, never reusing an existing name or following a final link."""
+    if name is None:
+        name = f"study_{uuid4().hex}"
+    path = output_root / _validate_basename(name, "Study name")
+    path.mkdir(parents=True, exist_ok=False)
+    return path
 
 
 class OutputManager:
@@ -180,3 +210,21 @@ class OutputManager:
             return []
 
         return [d.name for d in root.iterdir() if d.is_dir()]
+
+
+def write_new_html(path: Path, content: str) -> None:
+    """Install a complete HTML report without replacing existing files or links."""
+    _validate_basename(path.name, "Report filename")
+    if path.suffix.lower() != ".html":
+        raise ValueError("Report filename must end in .html")
+    _reject_symlink(path)
+    with NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", newline="\n", delete=False
+    ) as temporary:
+        source = Path(temporary.name)
+        try:
+            temporary.write(content)
+            temporary.close()
+            path.hardlink_to(source)
+        finally:
+            source.unlink(missing_ok=True)

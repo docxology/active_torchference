@@ -85,6 +85,14 @@ outcome writes to stderr. Invalid evidence takes precedence over
 differences: it exits `1` with a path diagnostic on stderr and no stdout.
 Invalid usage (including any other option except `--help`) exits `2`.
 
+## Studies
+
+The [multi-seed workflow](STUDIES.md#verify-the-evidence) groups ordinary
+runs under a parent containing `study.json`. Verify the whole folder with
+`--verify-study DIR`. Use `--compare-studies LEFT RIGHT` to compute descriptive
+differences after matching the seeds. Save the optional HTML and CSV outside
+the study so you can transport the original evidence independently.
+
 ## Python runs and demo artifacts
 
 In Python, `ExperimentRunner.run()` and `evaluate()` write the config,

@@ -14,6 +14,12 @@ and logger from `active_torchference.orchestrators`.
 | `ExperimentRunner(agent, environment, logger=...)` | Use `run_episode(max_steps=...)` for an in-memory episode, or `run(...)` and `evaluate(...)` for persisted experiments. |
 | `Logger(output_manager=...)`, `OutputManager(...)` | Write and organize the run's artifacts. |
 
+The [study API](STUDIES.md#python-api) exposes `study.run_study` and
+`study.verify_study` for verified multi-seed evidence,
+`study_comparison.compare_studies` for paired differences, and
+`study_report.write_study_report` for portable charts. Import these modules
+from `active_torchference` when you need study tools.
+
 See [architecture](ARCHITECTURE.md) for the agent/environment interaction
 and [belief and policy updates](BELIEF_AND_POLICY_UPDATES.md) for scoring
 shapes and the meaning of the diagnostic minimum.

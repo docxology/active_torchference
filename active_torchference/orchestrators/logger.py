@@ -9,32 +9,11 @@ from numbers import Integral, Real
 from pathlib import Path
 from statistics import mean, pstdev
 from sys import float_info
-from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Optional
 
 import torch
 
-from active_torchference.output_manager import OutputManager, _validate_basename
-
-
-@contextmanager
-def _atomic_output(path: Path, *, binary: bool = False):
-    temporary = NamedTemporaryFile(
-        mode="wb" if binary else "w",
-        encoding=None if binary else "utf-8",
-        dir=path.parent,
-        delete=False,
-    )
-    temporary_path = Path(temporary.name)
-    replaced = False
-    try:
-        with temporary:
-            yield temporary
-        temporary_path.replace(path)
-        replaced = True
-    finally:
-        if not replaced:
-            temporary_path.unlink(missing_ok=True)
+from active_torchference.output_manager import OutputManager, _atomic_output, _validate_basename
 
 
 def _real_metric_value(value: Any) -> int | float | None:
