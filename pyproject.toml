@@ -65,3 +65,6 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
 
+
+[tool.setuptools.package-data]
+active_torchference = ["report/*.html", "report/*.css", "report/*.js"]

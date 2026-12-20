@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>$title · Active Torchference study</title>
+<style>$style</style>
+</head>
+<body>
+<header><div class="line">
+  <div class="brand">
+    <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+      <path d="M1 18H7L13 5L20 31L27 13L30 18H35"/><circle cx="18" cy="18" r="16" opacity=".32"/>
+    </svg>
+    Active Torchference
+  </div>
+  <span class="badge">✓ Verified at export</span>
+</div></header>
+<main>
+  <section class="title">
+    <div><div class="eyebrow">Multi-seed study</div><h1>$title environment</h1></div>
+    <div class="meta">$trials seeds · $episodes episodes per seed<br>$steps steps maximum per episode · $policy policy</div>
+  </section>
+  <section class="cards" aria-label="Summary across seeds">$cards</section>
+  <p>Mean ± population standard deviation across seeds. Each seed contributes equally.</p>
+  <section class="panel interactive" hidden>
+    <div class="line">
+      <h2>Episode traces</h2>
+      <div class="controls">
+        <select aria-label="Metric" id="metric">
+          <option value="distance_to_goal">Distance to goal</option>
+          <option value="vfe">Variational free energy</option>
+          <option value="efe">Expected free energy</option>
+        </select>
+        <label>Episode <select id="episode"></select></label>
+      </div>
+    </div>
+    <div id="plot">
+      <svg id="chart" role="img" aria-label="Selected metric against step, one line per seed"></svg>
+    </div>
+    <div class="cursor">
+      <label for="step">Step <output id="index"></output></label><input type="range" min="1" id="step">
+      <button id="all">Show all</button>
+    </div>
+    <div id="legend" aria-label="Visible seeds and values at selected step"></div>
+    <p id="values" class="sr" aria-live="polite"></p>
+    <p id="definition"></p>
+  </section>
+  <noscript>Enable JavaScript to explore traces. Summary statistics and the complete seed table are available below.</noscript>
+  <section class="panel">
+    <div class="line"><h2>Seed comparison</h2><button id="csv" hidden>Download CSV ↓</button></div>
+    <div class="table" tabindex="0" role="region" aria-label="Per-seed results">
+      <table><thead><tr><th scope="col">Seed</th>$headers</tr></thead><tbody>$rows</tbody></table>
+    </div>
+    <p>Distance, VFE and EFE average all recorded steps for each seed. Endpoint averages the last distance of each episode.
+      The table always includes every seed and episode.</p>
+  </section>
+  <details class="panel"><summary>Method and evidence</summary>
+    <p>Continuous distance is Euclidean with a goal below 0.1. Grid distance is Manhattan with a goal at zero.
+      The oscillator tracks a moving target and has no binary goal. Timeouts alone do not count as reaching a goal.</p>
+    <p>VFE records the final pre-update objective in perception. EFE is the logged expected free energy.
+      These descriptive values do not establish performance on other seeds or environments.</p>
+    <p>The exporter checked every saved trial and recomputed the summary. Verify the original study again after any change.
+      The fingerprint identifies the exported manifest bytes. It does not certify authorship.</p>
+    <div class="eyebrow">study.json · SHA-256</div><code>$digest</code>
+  </details>
+</main>
+<script id="data" type="application/json">$payload</script>
+<script>$script</script>
+</body>
+</html>
