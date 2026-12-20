@@ -1,5 +1,9 @@
 # Final Fixes and Improvements - October 3, 2025
 
+> This development report records historical observations. See the
+> [archive index](README.md#2026-12-20-archived-api-examples-and-fixes-report) for example corrections and
+> limits of the retained test and performance evidence.
+
 ## Status: ✅ **ALL ISSUES RESOLVED**
 
 ---
