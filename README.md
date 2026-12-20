@@ -5,12 +5,20 @@ environments. The agent updates Gaussian beliefs by minimizing variational
 free energy and uses expected free energy to evaluate and refine candidate
 actions.
 
-The package declares Python 3.11 or newer. The
-[CPU quick start](docs/QUICKSTART.md) gives an example installation and
-records the environment reported for the checkpoint regression tests.
-See the [documentation](docs/README.md) for examples, interfaces, and
-output files. The [methods manuscript](docs/manuscript/README.md)
-describes the implemented objectives and numerical checks.
+Use `active-torchference` to run a seeded experiment or the Python API to
+compose your own perception, planning, and action loop. Start with the
+[CPU quick start](docs/QUICKSTART.md) for installation and a three-step
+oscillator run. Use `--verify RUN_DIR` to check a saved CLI run without
+rerunning it, `--compare LEFT RIGHT` to verify and compare two saved runs
+on CPU, or `--replay RUN_DIR` to start a new run from the recorded settings.
+See the [output guide](docs/OUTPUT_STRUCTURE.md) for the artifacts and
+[bundled examples](examples/README.md#verify-a-saved-demo-collection)
+for verifying demo collections with `--verify-root`. To run experiments
+in Python or restore just the agent state, see the [API reference](docs/API.md).
+
+The [documentation index](docs/README.md) links to the architecture and
+method guides. The [methods manuscript](docs/manuscript/README.md)
+describes the objectives and numerical checks.
 
 The project is licensed under [MIT](LICENSE). See [CITATION.cff](CITATION.cff)
 when citing the software.

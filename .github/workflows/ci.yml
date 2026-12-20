@@ -10,11 +10,46 @@ permissions:
 
 jobs:
   test:
+    name: CPU / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.11"
+            wheel: false
+          - python-version: "3.15.2"
+            wheel: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      MPLBACKEND: Agg
+      UV_NO_PROGRESS: "1"
+      UV_PYTHON: ${{ matrix.python-version }}
+      # Route PyTorch packages alone to the official CPU index.
+      UV_TORCH_BACKEND: cpu
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@v10.4.2
 
-      - name: Test
-        run: uv run --no-progress --with-requirements requirements.txt pytest -q
+      - name: Install matrix Python
+        run: uv python install "$UV_PYTHON"
+
+      - name: Test and validate checkout
+        if: ${{ !matrix.wheel }}
+        run: |
+          venv="$RUNNER_TEMP/checkout-venv"
+          uv venv --python "$UV_PYTHON" "$venv"
+          uv pip install --python "$venv/bin/python" -e '.[test]'
+          make test validate PYTHON="$venv/bin/python" PYTEST_ARGS=-q \
+            VALIDATION_DIR="$RUNNER_TEMP/checkout-validation"
+
+      - name: Build, smoke-test installed wheel, and run gates
+        if: ${{ matrix.wheel }}
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: make check-wheel PYTEST_ARGS=-q

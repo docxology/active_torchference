@@ -11,7 +11,7 @@ from active_torchference.environment import (
     Environment,
     ContinuousEnvironment,
     GridWorld,
-    OscillatorEnvironment
+    OscillatorEnvironment,
 )
 from active_torchference.free_energy import VariationalFreeEnergy, ExpectedFreeEnergy
 from active_torchference.beliefs import BeliefState
@@ -32,4 +32,3 @@ __all__ = [
     "Config",
     "OutputManager",
 ]
-
