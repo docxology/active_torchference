@@ -1094,4 +1094,4 @@ Categorical entropy.
 - **[API.md](API.md)** - Detailed API documentation
 - **[AGENTS.md](AGENTS.md)** - Usage examples
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** - System design
-- **[../active_torchference/README.md](../active_torchference/README.md)** - Package structure
+- **[Package structure at the archived revision](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/README.md)**
