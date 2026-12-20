@@ -1,5 +1,9 @@
 # API Documentation
 
+> This API guide describes the [archived revision](https://github.com/docxology/active_torchference/tree/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4).
+> See the [archive index](README.md#2026-12-20-archived-api-examples-and-fixes-report) for example corrections and the
+> [maintained API reference](../API.md) for current interfaces.
+
 ## Core Classes
 
 ### ActiveInferenceAgent
