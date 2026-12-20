@@ -14,3 +14,18 @@ Their paths and examples refer to that layout.
 
 The [current documentation](../README.md) links the maintained CPU quick
 start, method references, and numerical verification instructions.
+
+## 2026-12-20: Scope of the archived output guide
+
+The [original output guide](OUTPUT_STRUCTURE.md) shows an example layout from
+the earlier implementation. The
+[historical logger](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/logger.py#L138-L150)
+used `.pkl` checkpoint names. `experiment_info.json` illustrates the metadata category. The
+tracked legacy runs retain selected configurations, episode files and figures.
+The file inventory lacks that example metadata file and the historical
+checkpoints. Use the retained samples to inspect recorded values. Reproducing
+a run also requires the generating source, runtime, and settings.
+
+See the [maintained output guide](../OUTPUT_STRUCTURE.md) for the current
+`.pt` checkpoint paths, `metadata/run.json`, and the saved-run verification
+and replay commands.

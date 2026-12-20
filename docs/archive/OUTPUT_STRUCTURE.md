@@ -1,5 +1,10 @@
 # Unified Output Directory Structure
 
+> **Archive scope, 2026-12-20.** The original example below describes an
+> earlier output layout. See the [dated evidence note](README.md#2026-12-20-scope-of-the-archived-output-guide)
+> and the [maintained output guide](../OUTPUT_STRUCTURE.md) for the tracked
+> artifact scope and current file names.
+
 ## Overview
 
 **All outputs are organized into subdirectories of a single top-level output folder.**
