@@ -2,6 +2,9 @@
 
 - [CPU quick start](QUICKSTART.md) installs the library and runs one
   perception, planning, and action cycle.
+- [Multi-seed studies](STUDIES.md) walks through a paired experiment,
+  offline charts, CSV export and the interpretation of seed variation.
+
 - [Architecture](ARCHITECTURE.md) explains the runtime and data flow.
 - [API reference](API.md) describes the principal interfaces.
 - [Belief and policy updates](BELIEF_AND_POLICY_UPDATES.md) documents the

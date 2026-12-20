@@ -1,0 +1,73 @@
+:root {
+  font: 16px/1.5 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+  color:#12253e;
+  background:#f4f6fa;
+}
+* {box-sizing:border-box}
+body,h1,h2,p {margin:0}
+header {background:#102842; color:#fff; padding:1.25rem 0}
+main,header .line {width:min(1160px,92%); margin:auto}
+.line,.brand,.title,.controls,#legend,.cursor, label {display:flex; align-items:center; gap:.65rem; flex-wrap:wrap}
+.line, .title {justify-content:space-between}
+.brand {font-weight:650; letter-spacing:-.015em; font-size:1.1rem}
+.brand svg {color:#8ddce9}
+.badge {font-size:.82rem; color:#b0eee1; background:#193951; padding:.32rem .65rem; border-radius:6px}
+.title {margin:2.1rem 0 1.5rem; align-items:end}
+.eyebrow {text-transform:uppercase; font-weight:680; letter-spacing:.13em; font-size:.72rem; color:#23599c}
+h1 {font-size:clamp(1.8rem,3.4vw,3rem); line-height:1.17; letter-spacing:-.04em; font-weight:640}
+h2 {font-size:1.32rem; letter-spacing:-.025em}
+.meta,p,article span,small {font-size:.88rem; color:#516176}
+.meta {text-align:right}
+.cards {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1rem}
+article,.panel {background:white; border-radius:14px; border:1px solid #dce3eb; padding:1.4rem 1.6rem}
+article strong {display:block; font-weight:630; font-size:clamp(1.3rem,2.35vw,2.1rem); letter-spacing:-.036em; overflow-wrap:anywhere}
+article span {font-weight:570}
+article:first-child {background:#123c76; border-color:transparent; color:white}
+article:first-child span,article:first-child small {color:#cee1ff}
+.panel {margin-top:1.3rem}
+p {margin-top:.9rem}
+button,select,label {font:inherit; font-size:.875rem; color:#1b3e67; font-weight:550}
+button,select {border:1px solid #cdd9e7; background:white; border-radius:7px; padding:9px 13px; cursor:pointer; max-width:100%}
+button:hover,select:hover {background:#f0f6ff}
+:focus-visible {outline:3px solid #cb6900; outline-offset:2px}
+#chart {height:clamp(230px,33vh,390px); width:100%; cursor:crosshair; margin:.8rem 0 .3rem; overflow:visible}
+text {font:12px ui-monospace,monospace; fill:#566982}
+.cursor {border-radius:9px; padding:.65rem 1rem; background:#f1f5fb; gap:1rem}
+.cursor label {min-width:5rem}
+input {flex:1; accent-color:#23599c; min-width:50px; cursor:pointer}
+#legend {margin:1rem 0 0}
+#legend button {border-left:4px solid var(--seed); font-variant-numeric:tabular-nums}
+#legend button[aria-pressed=false] {color:#5c6776; border-left-color:#a3b0be; text-decoration:line-through}
+.table {overflow:auto; margin-top:1rem}
+table {width:100%; border-collapse:collapse; text-align:right; font-size:.93rem}
+th,td {padding:.85rem; white-space:nowrap; border-bottom:1px solid #e2e8f0}
+th {font-weight:590}
+th:first-child {text-align:left}
+thead {background:#f1f5fb}
+details {margin-bottom:3rem}
+summary {cursor:pointer; font-weight:580}
+details .eyebrow {margin-top:1.25rem}
+code {overflow-wrap:anywhere}
+.sr {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%)}
+@media(max-width:760px) {
+  .title {margin-top:1.3rem}
+  .meta {text-align:left}
+  .cards {grid-template-columns:repeat(2,1fr); gap:.55rem}
+  .panel,article {padding:1rem}
+  .cursor {padding:.5rem; gap:.4rem}
+  .cursor label {min-width:0}
+  .brand {font-size:.94rem}
+  .badge {padding:.25rem; font-size:.72rem}
+  button,select {padding:8px 10px}
+}
+@media print {
+  :root,article:first-child,header {color:#12253e; background:white}
+  article:first-child span,article:first-child small,.badge {color:#12253e}
+  .cursor input,.cursor button,#csv {display:none}
+  .cards {grid-template-columns:repeat(4,1fr)}
+  .panel,article {padding:.6rem; break-inside:avoid}
+  table {font-size:9pt}
+  th,td {padding:5px}
+  #chart {height:190px}
+}

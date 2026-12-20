@@ -70,6 +70,20 @@ The CLI releases completed episode trajectories after saving them, while
 keeping metrics and the agent's final episode history. This also applies
 to `--replay`.
 
+## Explore several seeds
+
+Use the fresh `run_root` from the previous step.
+
+```sh
+.venv/bin/active-torchference --environment continuous --seeds 7 13 19 \
+  --episodes 2 --steps 10 --output-root "$run_root" --name study
+.venv/bin/active-torchference --verify-study "$run_root/study"
+.venv/bin/active-torchference --report-study "$run_root/study" --html "$run_root/study.html"
+```
+
+Open `study.html` from the output folder. The [study guide](STUDIES.md)
+covers paired comparisons, interpretation and exporting CSV data.
+
 ## Verify or replay a saved run
 
 Move the whole run directory and verify it in its new location. The
