@@ -14,17 +14,18 @@ means. The weight comparison holds initial models, beliefs, policy and
 candidate draws fixed: it uses `Config(seed=42)` for initialization and
 resets the PyTorch RNG to the same state before each single-iteration
 plan. Thus it measures reweighting the same candidate components, not the
-effect of changing the weights on long-run behavior. The regenerated
-plots visualize the two sets of diagnostics.
+effect of changing the weights on long-run behavior. The plots illustrate
+the two sets of diagnostics. A render-only preview uses archived plots,
+while a fresh build regenerates both plots with the current CPU validators.
 
-![VFE diagnostics from the seeded CPU validation run. Panels show values by timestep, within-step iterations, latent state evolution, and within-step reduction.](../../output/figures/vfe_validation.png){#fig:vfe_validation}
+![VFE diagnostics. Panels show values by timestep, within-step iterations, latent state evolution, and within-step change.](../../output/figures/vfe_validation.png){#fig:vfe_validation}
 
-![EFE diagnostics from the seeded CPU validation run. Panels show per-policy cost, horizon costs, optimization history and the candidate cost distribution.](../../output/figures/efe_validation.png){#fig:efe_validation}
+![EFE diagnostics. Panels show per-policy cost, horizon costs, optimization history and the candidate cost distribution.](../../output/figures/efe_validation.png){#fig:efe_validation}
 
 The stored file `output/simple_navigation/data/episode_0000.json` is a
 historical navigation example [@torchference]. Its episode diagnostics
 are shown below, with the means rounded to four decimal places. The
-two validation plots come from separate CPU runs.
+plots and the archived episode have separate provenance.
 
 | Logged field | Archived value |
 | --- | ---: |
