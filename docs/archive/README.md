@@ -62,3 +62,35 @@ distribution. The evaluator reports `mean_efe`, and `plan()` reports that
 mean as `efe`. See the maintained [belief and policy guide](../BELIEF_AND_POLICY_UPDATES.md)
 and [method reference](../METHOD_REFERENCE.md#continuous-objectives) for the
 current scoring calculation.
+
+## 2026-12-20 Archived API examples and fixes report
+
+The [archived API guide](API.md) and [October 2025 fixes report](FINAL_FIXES_AND_IMPROVEMENTS.md)
+describe the older implementation. The linked archive revision includes
+`OscillatorEnvironment` and exports `ExperimentRunner`, `Logger`,
+`Visualizer`, `Animator`, and `OutputManager` from
+`active_torchference.orchestrators`. Use the [maintained API reference](../API.md)
+and [output guide](../OUTPUT_STRUCTURE.md) for the current interfaces.
+
+- `PolicyEvaluator.evaluate_policy(...)` returns three values in the archived
+  revision. Unpack `per_candidate_efe, per_timestep_efe, info`. The archived
+  example raises `ValueError` because it unpacks the tuple into two variables.
+- `ContinuousEnvironment.reset()` returns the observation tensor. Use
+  `obs = env.reset()` in the fixes report and the historical complete-analysis
+  demo. Unpacking a two-element observation there passes only the first
+  coordinate to the agent. `env.step(action)` returns the observation and an
+  information dictionary.
+- The archived history stores copies of the belief mean and standard
+  deviation tensors and includes `efe_per_policy` and
+  `efe_per_policy_per_timestep`. The comprehensive GIF plots up to ten
+  candidate traces with a mean line when candidate history is present.
+  Historical `Visualizer.show()` prints a notice. Plot methods can write PNG
+  files when a save destination is configured. `generate_html_report()` writes
+  an HTML file with inline PNG renderings.
+
+The fixes report records what its author observed in one development snapshot.
+Its test count and timing, telemetry, and performance numbers have no
+accompanying run log, complete settings, or benchmark protocol in the archive.
+Use the current [verification commands](../../AGENTS.md#commands-from-the-repository-root)
+and [pinned build guide](../manuscript-build.md) to assess a specific checkout.
+Convergence and release readiness require separate evidence.
