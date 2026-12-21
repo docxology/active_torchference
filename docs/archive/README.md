@@ -35,6 +35,41 @@ and replay commands.
 The table of contents now points to the existing
 [ActiveInferenceAgent section](METHOD_REFERENCE.md#activeinferenceagent).
 
+### Archived method reference errata
+
+The [archived method reference](METHOD_REFERENCE.md) records selected
+interfaces at revision `fc13dc2e11214136a597c9d6609bc03a0a5bfdc4`. Its historical text is retained below the
+scope note. For today's interfaces, use the [package API index](../api/README.md),
+[detailed API reference](../API.md), and [method guide](../METHOD_REFERENCE.md).
+
+- The archive contains 79 callable headings, including constructors and
+  utility functions. Its summary reports 82 because it counts one extra
+  entry each under `ActiveInferenceAgent`, `BeliefState`, and `Logger`.
+- The [historical `ExperimentRunner.run()` signature](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/runner.py#L137-L145)
+  defaults to `num_episodes=10`, `max_steps_per_episode=100`,
+  `deterministic=False`, `render=False`, `save_every=10`, and `verbose=True`.
+  The [current runner](https://github.com/docxology/active_torchference/blob/1ee07502151c3e161deec728b76647d151e87140/active_torchference/orchestrators/runner.py#L158-L179)
+  also has a keyword-only `retain_episodes=True` option.
+- [Historical `get_history()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/agent.py#L274-L317)
+  returns the stored dictionary directly. In addition to the five fields
+  listed in the archive, it contains `belief_stds`, `efe_per_policy`,
+  `efe_per_policy_per_timestep`, `efe_components`, `action_samples`, and
+  `best_policy_idx`.
+- [Historical `Visualizer.show()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L652-L654)
+  only prints a notice. Plot methods can save PNG files when a destination
+  is configured. The historical class also includes
+  [`plot_efe_per_action()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L382-L402),
+  [`plot_epistemic_pragmatic_balance()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L475-L495),
+  [`plot_belief_with_uncertainty()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L560-L578), and
+  [`generate_html_report()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L656-L669).
+  The report returns `None` without a save directory. With one, it writes
+  `analysis_report.html` with inline PNG renderings and returns its path
+  as a string. [Report output](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L777-L818)
+
+The [archived API examples and fixes report](#2026-12-20-archived-api-examples-and-fixes-report)
+section records other verified historical behavior and the limits of its
+retained test and performance evidence.
+
 ## 2026-12-20 Documentation of the historical inference methods
 
 The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
