@@ -70,6 +70,16 @@ The [archived API examples and fixes report](#2026-12-20-archived-api-examples-a
 section records other verified historical behavior and the limits of its
 retained test and performance evidence.
 
+#### 2026-12-21: Ordering and configuration serialization
+
+- The archived [table of contents](METHOD_REFERENCE.md#table-of-contents)
+  follows document order. `Animator` appears after `Visualizer`, and utility
+  functions appear last.
+- At the archived revision, [`Config`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/config.py#L33-L43)
+  declares `num_belief_iterations`. The dictionary returned by
+  [`Config.to_dict()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/config.py#L79-L101)
+  omits that field.
+
 ## 2026-12-20 Documentation of the historical inference methods
 
 The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
