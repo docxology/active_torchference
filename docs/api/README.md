@@ -23,8 +23,8 @@ Import `ExperimentRunner`, `Logger`, and `OutputManager` from
 [experiment execution](../API.md#running-an-experiment) for in-memory
 episodes and persisted runs.
 
-The [study Python API](../STUDIES.md#python-api) documents running and verifying
-a saved study, comparing recorded runs, and exporting reports. The
+The [study Python API](../STUDIES.md#python-api) documents running a new
+study, verifying saved evidence, comparing recorded runs, and exporting reports. The
 [isolation guide](../ISOLATION.md) describes when environmental draws can be
 matched across policies.
 
