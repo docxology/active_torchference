@@ -13,8 +13,14 @@ From the repository root, create a virtual environment with [uv](https://docs.as
 uv venv --python 3.12 .venv
 ```
 
-On Linux, install PyTorch from its CPU wheel index first. On macOS, skip
-this command: the standard PyPI PyTorch wheel supports CPU execution.
+On Linux, choose a matching wheel from the [PyTorch CPU index](https://download.pytorch.org/whl/cpu/torch/)
+and run the command below. For example, the index lists PyTorch 2.15.0+cpu
+wheels for CPython 3.12 on x86-64 and ARM64 Linux with glibc 2.28 or newer.
+The command lets uv select a compatible version.
+
+On Apple Silicon with macOS 14 or newer, skip this command and install
+from PyPI in the next step. PyPI lists a CPython 3.12 wheel for that
+platform in [PyTorch 2.16.0](https://pypi.org/project/torch/2.16.0/#files).
 
 ```sh
 uv pip install --python .venv/bin/python --index https://download.pytorch.org/whl/cpu torch
@@ -30,6 +36,15 @@ Use `make install PYTHON=.venv/bin/python` for a runtime-only install
 or `make install-dev PYTHON=.venv/bin/python` to include the test
 dependencies and development tools. Both use `uv pip` and work even
 when the virtual environment does not have `pip`.
+
+The [December 20 CPU checks](https://github.com/docxology/active_torchference/pull/33)
+passed 1,067 tests on Apple Silicon with CPython 3.12.16 and PyTorch
+2.16.0. The [earlier checkpoint regression](https://github.com/docxology/active_torchference/pull/23)
+reported 109 passing tests with CPython 3.12 and CPU PyTorch 2.5.1.
+
+These records cover Apple Silicon execution on CPython 3.12.16 and list
+Linux wheel availability. Linux execution with the example 2.15.0+cpu
+wheel and execution on CPython 3.14 or 3.15 remain unverified here.
 
 Check the installation and run the tests from the repository root:
 
