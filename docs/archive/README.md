@@ -80,6 +80,26 @@ retained test and performance evidence.
   [`Config.to_dict()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/config.py#L79-L101)
   omits that field.
 
+#### 2026-12-21: Runner defaults, default goal, and plot returns
+
+At the archived revision:
+
+- [`ExperimentRunner(agent, environment, logger=None, config=None)`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/runner.py#L19-L25)
+  requires the agent and environment.
+  [`run_episode(max_steps=100, deterministic=False, render=False)`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/runner.py#L62-L67)
+  and [`evaluate(num_episodes=10, max_steps_per_episode=100, verbose=True)`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/runner.py#L214-L219)
+  can each be called without arguments.
+- When `goal_position` is omitted, [`ContinuousEnvironment`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/environment.py#L79-L96)
+  creates an all-ones goal tensor of length `config.obs_dim` on the configured
+  device and dtype. With the [default observation dimension of two](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/config.py#L33-L36),
+  this gives the two-element goal shown in the archive.
+- [`Visualizer.plot_beliefs()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L84-L100)
+  and [`plot_actions()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L218-L234)
+  return `None` when their corresponding history lists are empty.
+  [`plot_trajectory_2d()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L132-L159)
+  returns `None` when the observation history is empty or has fewer than two
+  coordinates per observation.
+
 ## 2026-12-20 Documentation of the historical inference methods
 
 The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
