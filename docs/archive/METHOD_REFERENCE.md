@@ -1,5 +1,10 @@
 # Method Reference
 
+> **Archive scope.** The historical method list covers selected interfaces.
+> See the [errata and source links](README.md#archived-method-reference-errata)
+> for verified corrections. Use the [package API index](../api/README.md)
+> for current interfaces.
+
 Quick alphabetical reference for all public methods in Active Torchference.
 
 ## Table of Contents
