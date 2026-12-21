@@ -8,7 +8,8 @@
   and observation noise steady across policies and check the saved evidence.
 
 - [Architecture](ARCHITECTURE.md) explains the runtime and data flow.
-- [API reference](API.md) describes the principal interfaces.
+- [API index](api/README.md) maps package exports, runners, and commands.
+  The [API reference](API.md) gives call contracts and examples.
 - [Belief and policy updates](BELIEF_AND_POLICY_UPDATES.md) documents the
   implemented objectives and their approximations.
 - [Outputs and verification](OUTPUT_STRUCTURE.md) describes the numerical
