@@ -122,6 +122,19 @@ At the archived revision:
   description. The [maintained output guide](../OUTPUT_STRUCTURE.md)
   describes current artifact verification.
 
+#### 2026-12-22: Logged steps and saved JSON
+
+At the archived revision, [`log_step()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/logger.py#L73-L102)
+keeps the timestep and selected metrics in memory. It does not write a
+step file or save either input dictionary wholesale. [`log_episode()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/logger.py#L104-L120)
+writes `data/episode_NNNN.json` for the supplied number and increments
+the episode counter after a successful write. Reusing a number replaces
+that JSON file but increments the counter again. The
+[summary’s episode count](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/logger.py#L204-L220) counts writes rather than
+distinct files. [`save_metrics()` and `save_config()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/logger.py#L152-L182)
+write JSON to `logs/metrics.json` by default and `config/config.json`
+respectively.
+
 ## 2026-12-20 Documentation of the historical inference methods
 
 The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
