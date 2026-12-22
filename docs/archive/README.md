@@ -135,6 +135,23 @@ distinct files. [`save_metrics()` and `save_config()`](https://github.com/docxol
 write JSON to `logs/metrics.json` by default and `config/config.json`
 respectively.
 
+#### 2026-12-22: Plot destinations and figure cleanup
+
+At the archived revision, [`Visualizer(output_manager=None, save_dir=None)`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L19-L37)
+uses the output manager’s visualization directory whenever one is supplied.
+Otherwise it creates the directory given by `save_dir`, if supplied.
+With neither argument, these plot methods return figures without writing PNGs.
+
+- [`plot_free_energy(history, title="Free Energy Over Time")`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L39-L82)
+  reads the `vfe` and `efe` series and returns a figure even when both
+  series are empty. With a save destination it writes `free_energy.png`.
+- [`plot_comprehensive_summary(history, goal=None)`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L266-L380)
+  reads `vfe`, `efe`, `observations`, `beliefs`, and `actions`. It returns
+  the summary figure and saves `summary.png` when a destination is configured.
+- [`close_all()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/visualizer.py#L820-L822)
+  closes all open Matplotlib figures in the process, including figures
+  created outside the visualizer.
+
 ## 2026-12-20 Documentation of the historical inference methods
 
 The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
