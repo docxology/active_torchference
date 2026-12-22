@@ -100,6 +100,28 @@ At the archived revision:
   returns `None` when the observation history is empty or has fewer than two
   coordinates per observation.
 
+#### 2026-12-22: Output directories and animation formats
+
+At the archived revision:
+
+- [`OutputManager`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/output_manager.py#L25-L70)
+  creates the experiment directory and its category folders, including
+  `logs_dir`, `checkpoints_dir`, and `visualizations_dir`. With no
+  experiment name it uses `exp_YYYYMMDD_HHMMSS` from the local clock.
+  The constructor stops after creating the directory structure.
+- [`get_path()` and `get_experiment_summary()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/output_manager.py#L72-L123)
+  return a path for a known category and a dictionary of the directory
+  locations respectively. An unknown category raises `ValueError`.
+  [`list_experiments()`](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/output_manager.py#L140-L155)
+  returns the names of all direct child directories.
+- The archived animator uses PillowWriter and supplies GIF filenames by
+  default for [trajectory](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/animator.py#L36-L41),
+  [beliefs](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/animator.py#L134-L138),
+  and [comprehensive](https://github.com/docxology/active_torchference/blob/fc13dc2e11214136a597c9d6609bc03a0a5bfdc4/active_torchference/orchestrators/animator.py#L218-L223)
+  animation. The archive's GIF/video directory label is a category
+  description. The [maintained output guide](../OUTPUT_STRUCTURE.md)
+  describes current artifact verification.
+
 ## 2026-12-20 Documentation of the historical inference methods
 
 The [archived architecture guide](ARCHITECTURE.md#testing-strategy)
