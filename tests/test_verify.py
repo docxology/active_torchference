@@ -677,6 +677,10 @@ def test_verify_accelerator_authored_run_on_cpu(tmp_path, capsys):
     config["device"] = "cuda:99"
     checkpoint["config"] = config
     _write_json(config_path, config)
+    environment_path = source / "metadata/environment.json"
+    environment = _read_json(environment_path)
+    environment["device"] = "cuda:99"
+    _write_json(environment_path, environment)
     torch.save(checkpoint, checkpoint_path)
     before = _snapshot(source.parent)
     _assert_summary(source, original, capsys)

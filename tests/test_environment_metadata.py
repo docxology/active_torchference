@@ -116,3 +116,29 @@ def test_verify_rejects_malformed_environment_metadata(tmp_path, capsys):
     assert error.value.code == 1
     streams = capsys.readouterr()
     assert str(path) in streams.err
+
+
+def test_verify_accepts_matching_environment_metadata(tmp_path, capsys):
+    experiment = _run(tmp_path, "trial")
+    capsys.readouterr()
+    assert main(["--verify", str(experiment)]) == 0
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("device", "cuda:0"), ("dtype", "torch.float64")],
+)
+def test_verify_rejects_environment_disagreeing_with_config(tmp_path, capsys, field, value):
+    experiment = _run(tmp_path, "trial")
+    capsys.readouterr()
+    path = experiment / ENVIRONMENT_PATH
+    recorded = _read_json(path)
+    recorded[field] = value
+    _write_json(path, recorded)
+    with pytest.raises(SystemExit) as error:
+        main(["--verify", str(experiment)])
+    assert error.value.code == 1
+    streams = capsys.readouterr()
+    assert str(path) in streams.err
+    assert field in streams.err

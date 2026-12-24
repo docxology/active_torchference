@@ -21,7 +21,7 @@ from ._artifacts import (
     read_object,
 )
 from ._comparison import _first_difference
-from ._environment import read_environment
+from ._environment import ENVIRONMENT_PATH, read_environment
 from ._experiment import _new_environment
 from .config import Config
 from .environment import ContinuousEnvironment, GridWorld, OscillatorEnvironment
@@ -294,11 +294,23 @@ def _trajectory_checker(
     return check
 
 
+def _check_environment_agreement(source: Path, config: Config, environment: dict[str, str]) -> None:
+    expected = {"device": str(config.device), "dtype": str(config.dtype)}
+    for field, value in expected.items():
+        if environment[field] != value:
+            path = source / ENVIRONMENT_PATH
+            raise ValueError(
+                f"{path}: environment field {field!r} is {environment[field]!r}, "
+                f"but the saved configuration records {value!r}"
+            )
+
+
 def _run_artifacts(
     source: Path, config: Config, options: dict[str, Any], *, preserve_decimals: bool = False
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield evidence in comparison order; exhaustion completes validation."""
-    read_environment(source)
+    if (environment := read_environment(source)) is not None:
+        _check_environment_agreement(source, config, environment)
     saved_config = config.to_dict()
     yield _CONFIG, saved_config
     yield _OPTIONS, options
