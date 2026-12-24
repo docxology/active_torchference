@@ -21,6 +21,7 @@ from ._artifacts import (
     read_object,
 )
 from ._comparison import _first_difference
+from ._environment import read_environment
 from ._experiment import _new_environment
 from .config import Config
 from .environment import ContinuousEnvironment, GridWorld, OscillatorEnvironment
@@ -297,6 +298,7 @@ def _run_artifacts(
     source: Path, config: Config, options: dict[str, Any], *, preserve_decimals: bool = False
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield evidence in comparison order; exhaustion completes validation."""
+    read_environment(source)
     saved_config = config.to_dict()
     yield _CONFIG, saved_config
     yield _OPTIONS, options

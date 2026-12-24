@@ -127,7 +127,7 @@ class Logger:
     def _has_unprepared_metadata(self) -> bool:
         # Inspect entries without dereferencing run.json, including a dangling link.
         return any(
-            entry.name != "run.json" or not self._prepared_run_metadata
+            entry.name not in ("run.json", "environment.json") or not self._prepared_run_metadata
             for entry in self.output_manager.metadata_dir.iterdir()
         )
 
@@ -265,6 +265,11 @@ class Logger:
         path = self._output_path("metadata", "run.json")
         self._write_json(path, options)
         self._prepared_run_metadata = self._output_state is _OutputState.AVAILABLE
+
+    def save_environment_metadata(self, environment: dict) -> None:
+        """Save software and host details to metadata/environment.json."""
+        path = self._output_path("metadata", "environment.json")
+        self._write_json(path, environment)
 
     def _write_json(self, path: Path, value: Any):
         with _atomic_output(path) as output:

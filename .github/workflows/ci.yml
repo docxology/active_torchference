@@ -30,11 +30,11 @@ jobs:
       # Route PyTorch packages alone to the official CPU index.
       UV_TORCH_BACKEND: cpu
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Install matrix Python
         run: uv python install "$UV_PYTHON"
@@ -53,3 +53,42 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
         run: make check-wheel PYTEST_ARGS=-q
+
+  browser:
+    name: Offline report browser tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      MPLBACKEND: Agg
+      UV_NO_PROGRESS: "1"
+      UV_PYTHON: "3.15.2"
+      UV_TORCH_BACKEND: cpu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install matrix Python and browser test dependencies
+        run: |
+          venv="$RUNNER_TEMP/browser-venv"
+          uv python install "$UV_PYTHON"
+          uv venv --python "$UV_PYTHON" "$venv"
+          uv pip install --python "$venv/bin/python" -e '.[test]'
+          npm ci
+          npx playwright-core install --with-deps chromium
+          echo "BROWSER_VENV=$venv" >> "$GITHUB_ENV"
+
+      - name: Run offline HTML report browser tests
+        run: |
+          browser="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
+          SHELL_BROWSER="$browser" make browser-test \
+            CLI="$BROWSER_VENV/bin/active-torchference"

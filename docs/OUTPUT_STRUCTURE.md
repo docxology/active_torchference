@@ -9,6 +9,7 @@ contains the following files after a successful run:
 | --- | --- |
 | `config/config.json` | Resolved `Config`, including the effective seed. |
 | `metadata/run.json` | CLI run options: `environment`, `episodes`, `max_steps_per_episode`, `deterministic`, and `seed`. |
+| `metadata/environment.json` | Software and host details for the run: `active_torchference`, `python_version`, `python_implementation`, `torch_version`, `numpy_version`, `platform`, `machine`, `device`, and `dtype`. |
 | `data/episode_0000.json`, … | One file per episode, numbered from zero. Tensor samples from the [episode dictionary](API.md#running-an-experiment) are stored as JSON lists. |
 | `logs/metrics.json` | Step metrics, including VFE, EFE, and distance to goal. The CLI leaves `custom` empty (`{}`). |
 | `checkpoints/episode_10_checkpoint.pt`, … | Agent state after every 10 completed episodes (one-based numbering), including the last episode if it falls on that interval. |
@@ -95,6 +96,13 @@ interactive comparison outside both study directories. Omit `--html` to
 receive the full comparison as JSON. Keep the reports and CSV exports
 separate from the original evidence.
 
+New studies use `schema_version` 2 and record the same software and host
+details in a `runtime` object in `study.json`. Studies created before
+that field was added (`schema_version` 1) and runs without
+`metadata/environment.json` remain verifiable and comparable. The recorded
+environment is provenance only: comparison ignores differences in versions and
+platforms.
+
 For [isolated CPU runs](ISOLATION.md), `metadata/run.json` records the
 environment generator scheme and trial seed. Each episode JSON adds
 `initial_observation` before the first action. Transition arrays still
@@ -106,8 +114,8 @@ the observation vectors.
 
 In Python, `ExperimentRunner.run()` and `evaluate()` write the config,
 episodes, metrics, and final checkpoint through `Logger(output_manager=...)`.
-The CLI writes `metadata/run.json` separately. Reusing the runner starts a
-fresh persisted run; read the current directory from
+The CLI writes `metadata/run.json` and `metadata/environment.json` separately.
+Reusing the runner starts a fresh persisted run; read the current directory from
 `runner.logger.output_manager.experiment_dir` after each call.
 CLI runs, including replay, release completed episode trajectories after
 saving them, while retaining metrics and the final episode's agent history.
