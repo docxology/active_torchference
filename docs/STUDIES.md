@@ -129,8 +129,10 @@ at least two distinct integers in the range 0 through 4,294,967,295.
 The ordered study seeds override any seed in the configuration. This avoids
 counting the same CPU random stream twice when larger seed values alias.
 The study restores the caller's PyTorch CPU generator state. Accelerator
-trials may reseed accelerator generators. Record the actual device, Python
-and PyTorch versions alongside evidence for comparisons across machines.
+trials may reseed accelerator generators. Each trial records the Python,
+PyTorch, NumPy, platform and device details in `metadata/environment.json`,
+and the study copies them into the `runtime` object of `study.json` for
+comparisons across machines.
 
 ## Verify the evidence
 
@@ -144,6 +146,7 @@ mean/
   seed-7/
     config/config.json
     metadata/run.json
+    metadata/environment.json
     logs/metrics.json
     data/episode_0000.json
     ...
@@ -178,8 +181,24 @@ failure. Recover the original evidence or run a fresh study.
 
 ## Test the browser report
 
-With `playwright-core` available to Node and `SHELL_BROWSER` set to a local
-Chromium executable, use the report created above.
+The browser suites use the repository's pinned `playwright-core` dev
+dependency. Install it and a matching Chromium once:
+
+```sh
+npm ci
+npx playwright-core install chromium
+```
+
+`make browser-test` generates fresh study and paired reports in a temporary
+directory, runs both suites, and removes the reports. Point `SHELL_BROWSER` at
+the installed Chromium; CI runs the same target.
+
+```sh
+SHELL_BROWSER="$(node -e "console.log(require('playwright-core').chromium.executablePath())")" \
+  make browser-test CLI="$cli"
+```
+
+To run a suite against the reports created above:
 
 ```sh
 STUDY_HTML="$lab/mean.html" node --test tests/study_browser.cjs

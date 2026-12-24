@@ -1,4 +1,6 @@
 PYTHON ?= python
+CLI ?= active-torchference
+NODE ?= node
 UV ?= uv
 PYTEST_ARGS ?=
 BUILD_DIR ?= dist
@@ -25,7 +27,7 @@ export MPLBACKEND=Agg; \
 endef
 
 .PHONY: help install install-dev check-env test test-verbose test-coverage examples validate \
-	build check check-wheel lint format format-check clean
+	browser-test build check check-wheel lint format format-check clean
 
 help:
 	@echo "Active Torchference - Development Commands"
@@ -42,6 +44,8 @@ help:
 	@echo "  make test-coverage    Run tests with coverage report"
 	@echo "  make validate         Run headless VFE/EFE validators in a new .validation-run/ directory"
 	@echo "                        (set VALIDATION_DIR to choose the destination)"
+	@echo "  make browser-test     Run the offline HTML report browser tests"
+	@echo "                        (set SHELL_BROWSER to a Chromium executable)"
 	@echo ""
 	@echo "Build:"
 	@echo "  make build            Build the source distribution and wheel with uv"
@@ -100,6 +104,22 @@ validate:
 		validation_dir=$$(mktemp -d .validation-run/run.XXXXXX); \
 	fi; \
 	$(run_validators)
+
+browser-test:
+	@set -eu; \
+	cli="$(CLI)"; \
+	case "$$cli" in */*) ;; *) cli=$$(command -v "$$cli");; esac; \
+	lab=$$(mktemp -d "$${TMPDIR:-/tmp}/torchference-browser.XXXXXX"); \
+	trap 'rm -rf -- "$$lab"' EXIT; \
+	export MPLBACKEND=Agg; \
+	"$$cli" --environment oscillator --seeds 7 13 19 --isolate-environment --deterministic \
+		--episodes 3 --steps 8 --output-root "$$lab" --name left > /dev/null; \
+	"$$cli" --environment oscillator --seeds 19 13 7 --isolate-environment \
+		--episodes 3 --steps 8 --output-root "$$lab" --name right > /dev/null; \
+	"$$cli" --report-study "$$lab/left" --html "$$lab/study.html" > /dev/null; \
+	"$$cli" --compare-studies "$$lab/left" "$$lab/right" --html "$$lab/paired.html" > /dev/null; \
+	STUDY_HTML="$$lab/study.html" "$(NODE)" --test tests/study_browser.cjs; \
+	STUDY_HTML="$$lab/paired.html" "$(NODE)" --test tests/paired_browser.cjs
 
 build:
 	$(UV_BUILD) "$(BUILD_DIR)"

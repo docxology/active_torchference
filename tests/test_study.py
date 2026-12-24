@@ -11,7 +11,7 @@ import torch
 
 from active_torchference import Config
 from active_torchference.cli import main
-from active_torchference.study import run_study, verify_study
+from active_torchference.study import evidence_sha256, run_study, verify_study
 
 _SETTINGS = {
     "hidden_dim": 1,
@@ -86,7 +86,7 @@ def test_cli_study_and_relocation(tmp_path, capsys):
     assert result["study_dir"] == str(root)
     assert result["verified"] is True
     assert result["seeds"] == [19, 0]
-    assert result["schema_version"] == 1
+    assert result["schema_version"] == 2
     assert "seed" not in result["config"]
     assert result["config"]["extra"] == _SETTINGS["extra"]
     assert {**_read(root / "study.json"), "study_dir": str(root), "verified": True} == result
@@ -103,9 +103,27 @@ def test_cli_study_and_relocation(tmp_path, capsys):
             "deterministic": True,
             "seed": seed,
         }
-        paths = ["config/config.json", "metadata/run.json", "logs/metrics.json"]
+        paths = [
+            "config/config.json",
+            "metadata/run.json",
+            "logs/metrics.json",
+            "metadata/environment.json",
+        ]
         paths.extend(f"data/episode_{i:04d}.json" for i in range(10))
         paths += ["checkpoints/episode_10_checkpoint.pt", "checkpoints/final_checkpoint.pt"]
+        environment = _read(child / "metadata/environment.json")
+        assert environment == result["runtime"]
+        assert set(environment) == {
+            "active_torchference",
+            "python_version",
+            "python_implementation",
+            "torch_version",
+            "numpy_version",
+            "platform",
+            "machine",
+            "device",
+            "dtype",
+        }
         digest = hashlib.sha256()
         for relative in paths:
             digest.update(relative.encode() + b"\0")
@@ -247,6 +265,7 @@ def test_failed_study_has_no_completed_manifest(tmp_path, capsys):
     ("pointer", "value"),
     [
         ("/schema_version", True),
+        ("/runtime/python_version", "0.0.0"),
         ("/config/extra/nested/0", 1),
         ("/deterministic", 0),
         ("/runs/0/directory", "../elsewhere"),
@@ -347,6 +366,32 @@ def test_verifier_catches_decimal_changes_below_float_resolution(saved):
     assert changed != raw and json.loads(changed) == before
     path.write_text(changed, encoding="utf-8")
     with pytest.raises(ValueError, match="disagrees"):
+        verify_study(saved)
+
+
+def _strip_environment_metadata(saved):
+    manifest_path = saved / "study.json"
+    manifest = _read(manifest_path)
+    manifest["schema_version"] = 1
+    del manifest["runtime"]
+    for row in manifest["runs"]:
+        child = saved / row["directory"]
+        (child / "metadata/environment.json").unlink()
+        row["evidence_sha256"] = evidence_sha256(child, manifest["episodes"])
+    _write(manifest_path, manifest)
+    return manifest
+
+
+def test_verify_study_accepts_legacy_manifest_without_environment(saved):
+    _strip_environment_metadata(saved)
+    verified = verify_study(saved)
+    assert verified["schema_version"] == 1
+    assert "runtime" not in verified
+
+
+def test_verify_study_requires_environment_for_current_schema(saved):
+    (saved / "seed-7/metadata/environment.json").unlink()
+    with pytest.raises(ValueError, match="metadata/environment.json"):
         verify_study(saved)
 
 

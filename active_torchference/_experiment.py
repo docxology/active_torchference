@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from ._artifacts import evidence_path, read_object, validate_config
+from ._environment import runtime_environment
 from ._environment_stream import ENVIRONMENT_RNG, validate_episode_seed
 from .agent import ActiveInferenceAgent
 from .config import Config
@@ -206,6 +207,9 @@ def run_experiment(
     output = OutputManager(output_root=output_root, experiment_name=name, exist_ok=False)
     logger = Logger(output_manager=output)
     logger.save_run_metadata(options)
+    logger.save_environment_metadata(
+        runtime_environment(device=str(config.device), dtype=str(config.dtype))
+    )
     runner = ExperimentRunner(agent, environment, logger=logger)
     runner.run(
         num_episodes=options["episodes"],

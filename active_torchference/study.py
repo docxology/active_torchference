@@ -16,6 +16,7 @@ import torch
 
 from ._artifacts import evidence_path, read_object, validate_config
 from ._comparison import _RecordedFloat, _first_difference
+from ._environment import ENVIRONMENT_PATH, read_environment
 from ._environment_stream import ENVIRONMENT_RNG
 from ._experiment import (
     _load_saved_settings,
@@ -29,7 +30,8 @@ from ._verification import _checkpoint_paths, _episode_paths, verify_run
 from .config import Config
 from .output_manager import _atomic_output, _reserve_study_directory
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
+_LEGACY_SCHEMA_VERSIONS = (1,)
 _MANIFEST = "study.json"
 _METRICS = (
     "total_steps",
@@ -58,7 +60,10 @@ def _study_seeds(seeds: Sequence[int]) -> list[int]:
 def evidence_sha256(child: Path, episodes: int) -> str:
     """Bind the names and bytes of a verified trial's required files in canonical order."""
     digest = hashlib.sha256()
-    settings = ("config/config.json", "metadata/run.json", "logs/metrics.json")
+    settings = ["config/config.json", "metadata/run.json", "logs/metrics.json"]
+    environment_path = child / ENVIRONMENT_PATH
+    if environment_path.exists() or environment_path.is_symlink():
+        settings.append(ENVIRONMENT_PATH)
     paths = chain(
         (child / name for name in settings),
         _episode_paths(child, episodes),
@@ -111,7 +116,13 @@ def _aggregate(runs: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _manifest(root: Path, seeds: list[int], shared: dict[str, Any] | None = None) -> dict[str, Any]:
+def _manifest(
+    root: Path,
+    seeds: list[int],
+    shared: dict[str, Any] | None = None,
+    *,
+    schema_version: int = _SCHEMA_VERSION,
+) -> dict[str, Any]:
     """Rebuild the study from the trials, never following manifest-supplied paths."""
     directories = [f"seed-{seed}" for seed in seeds]
     found = {p.name for p in root.iterdir() if p.name.startswith("seed-")}
@@ -121,6 +132,7 @@ def _manifest(root: Path, seeds: list[int], shared: dict[str, Any] | None = None
         raise ValueError(f"{root}: unexpected seed entries: {sorted(unexpected)}")
 
     runs = []
+    environment = None
     for seed, directory in zip(seeds, directories, strict=True):
         child = root / directory
         config, options = _load_saved_settings(child)
@@ -133,6 +145,14 @@ def _manifest(root: Path, seeds: list[int], shared: dict[str, Any] | None = None
             shared = settings
         elif (pointer := _first_difference(shared, settings)) is not None:
             raise ValueError(f"{child}: inconsistent study settings at {pointer}")
+        if schema_version >= 2:
+            child_environment = read_environment(child)
+            if child_environment is None:
+                raise ValueError(f"{child}: missing {ENVIRONMENT_PATH}")
+            if environment is None:
+                environment = child_environment
+            elif (pointer := _first_difference(environment, child_environment)) is not None:
+                raise ValueError(f"{child}: inconsistent environment metadata at {pointer}")
         metrics = verify_run(child, config, options)
         runs.append(
             {
@@ -145,13 +165,16 @@ def _manifest(root: Path, seeds: list[int], shared: dict[str, Any] | None = None
         del metrics
 
     assert shared is not None  # The seed list was validated before opening any trials.
-    return {
-        "schema_version": _SCHEMA_VERSION,
+    manifest = {
+        "schema_version": schema_version,
         **shared,
         "seeds": seeds,
         "runs": runs,
         "aggregate": _aggregate(runs),
     }
+    if schema_version >= 2:
+        manifest["runtime"] = environment
+    return manifest
 
 
 def verify_study(path: str | Path) -> dict[str, Any]:
@@ -166,12 +189,12 @@ def verify_study(path: str | Path) -> dict[str, Any]:
     try:
         recorded = read_object(evidence_path(root, manifest_path), preserve_decimals=True)
         version = recorded.get("schema_version")
-        if type(version) is not int or version != _SCHEMA_VERSION:
+        if type(version) is not int or version not in (_SCHEMA_VERSION, *_LEGACY_SCHEMA_VERSIONS):
             raise ValueError(f"unsupported study schema_version {version!r}")
         seeds = _study_seeds(recorded.get("seeds"))
     except ValueError as exc:
         raise ValueError(f"{manifest_path}: {exc}") from exc
-    actual = _manifest(root, seeds)
+    actual = _manifest(root, seeds, schema_version=version)
     # Compare the exact decimal values emitted by the writer. A different
     # decimal can round to the same binary64 value on ordinary JSON input.
     expected = json.loads(json.dumps(actual, allow_nan=False), parse_float=_RecordedFloat)

@@ -38,6 +38,10 @@ ENV/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Node browser-test dependencies
+node_modules/
+
 .tox/
 
 # Jupyter
