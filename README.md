@@ -30,3 +30,7 @@ describes the objectives and numerical checks.
 
 The project is licensed under [MIT](LICENSE). See [CITATION.cff](CITATION.cff)
 when citing the software.
+
+## Testing
+
+Run the test suite with the commands recorded in [docs/verification.md](docs/verification.md).

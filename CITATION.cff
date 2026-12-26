@@ -9,3 +9,5 @@ authors:
 repository-code: "https://github.com/docxology/active_torchference"
 abstract: "PyTorch framework for Active Inference agents that act by minimizing variational and expected free energy — no reward functions, no reinforcement learning. Modular beliefs, policy, and environment modules with JSON configs, rollout/horizon planning, and orchestrators for logging, plotting, and animation."
 license: MIT
+version: "0.1.0"
+date-released: "2026-12-25"
