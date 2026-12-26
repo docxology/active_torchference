@@ -40,3 +40,7 @@ The [objective reference](../BELIEF_AND_POLICY_UPDATES.md) describes scoring
 shapes and the assumptions behind reported diagnostics. The
 [architecture guide](../ARCHITECTURE.md) connects those interfaces to the
 environment, agent, and runner.
+
+## Layout note
+
+The Python package lives at the repository root (`active_torchference/`) because the historical build backend predates the `src/` layout; `docs/API.md` is the canonical API guide and `docs/archive/API.md` is a retained historical snapshot, not a second active source of truth. The root `package.json` is only for Playwright browser tests.

@@ -27,3 +27,5 @@ repo, nested inside the docxology workspace).
 
 ## Invariants
 - Output artifacts under `output/` and `validation/outputs/` are GENERATED — rerun the examples/validators in fresh artifact directories (or a disposable checkout for validation) rather than editing existing artifacts.
+
+- The Python package uses a root `active_torchference/` layout; `docs/api/` and `docs/API.md` describe the public API, with `docs/archive/` retained as historical snapshots. `package.json` only hosts browser-test tooling.

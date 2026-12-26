@@ -1,0 +1,15 @@
+{
+  "@context": "https://schema.org/",
+  "@type": "SoftwareSourceCode",
+  "author": {
+    "@id": "https://orcid.org/0000-0001-6232-9096",
+    "@type": "Person",
+    "name": "Daniel Ari Friedman"
+  },
+  "codeRepository": "https://github.com/docxology/active_torchference",
+  "datePublished": "2026-12-25",
+  "description": "PyTorch-based active inference framework with action-perception loops.",
+  "license": "MIT",
+  "name": "Active Torchference",
+  "version": "0.1.0"
+}
