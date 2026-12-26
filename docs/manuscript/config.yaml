@@ -22,3 +22,7 @@ files:
   - "03_evidence.md"
   - "04_limits.md"
   - "99_references.md"
+publication:
+  github_repository: "docxology/active_torchference"
+  repository_url: "https://github.com/docxology/active_torchference"
+  release_status: "repository-standard compliance baseline"
