@@ -14,3 +14,11 @@ render:
     pdf: true
     html: true
     slides: false
+
+files:
+  - "00_abstract.md"
+  - "01_design.md"
+  - "02_computation.md"
+  - "03_evidence.md"
+  - "04_limits.md"
+  - "99_references.md"
